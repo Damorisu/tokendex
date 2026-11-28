@@ -1,4 +1,4 @@
-//! Antigravity (agy CLI + IDE): `~/.gemini/antigravity{-cli,}/conversations/*.db`.
+//! Antigravity (agy CLI + IDE): `~/.gemini/antigravity{-cli,-ide,}/conversations/*.db`.
 //!
 //! Each conversation is a SQLite file. `gen_metadata.data` holds one protobuf per
 //! model call; usage lives at field 1 → 17 → 2:
@@ -197,10 +197,14 @@ pub fn parse_quota(text: &str, ts: i64) -> Option<QuotaSnapshot> {
 
 pub fn roots() -> Vec<PathBuf> {
     let g = home().join(".gemini");
-    [g.join("antigravity-cli/conversations"), g.join("antigravity/conversations")]
-        .into_iter()
-        .filter(|r| r.is_dir())
-        .collect()
+    [
+        g.join("antigravity-cli/conversations"),
+        g.join("antigravity/conversations"),
+        g.join("antigravity-ide/conversations"),
+    ]
+    .into_iter()
+    .filter(|r| r.is_dir())
+    .collect()
 }
 
 pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -214,12 +218,30 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// IDE directories can contain copies of the same conversation. Keep the most
+/// complete parsed event list; break equal-length ties by path for stable output.
+pub fn merge<'a>(files: impl IntoIterator<Item = (&'a Path, &'a [Event])>) -> Vec<Event> {
+    let mut conversations = BTreeMap::new();
+    for (path, events) in files {
+        let Some(id) = path.file_name() else { continue };
+        let chosen = conversations.entry(id).or_insert((path, events));
+        if events.len() > chosen.1.len() || (events.len() == chosen.1.len() && path < chosen.0) {
+            *chosen = (path, events);
+        }
+    }
+    conversations
+        .values()
+        .flat_map(|(_, events)| events.iter().cloned())
+        .collect()
+}
+
 /// Files that say which workspace each conversation ran in (CLI + IDE).
 pub fn workspace_sources() -> Vec<PathBuf> {
     let g = home().join(".gemini");
     vec![
         g.join("antigravity-cli/conversation_summaries.db"),
         g.join("antigravity/conversation_summaries.db"),
+        g.join("antigravity-ide/conversation_summaries.db"),
         g.join("antigravity-cli/history.jsonl"),
     ]
 }
@@ -228,8 +250,9 @@ pub fn workspace_sources() -> Vec<PathBuf> {
 pub fn workspaces() -> HashMap<String, Arc<str>> {
     let mut map = HashMap::new();
     let src = workspace_sources();
+    let Some((history, databases)) = src.split_last() else { return map };
     // Oldest source first so the summaries databases win.
-    if let Ok(text) = std::fs::read_to_string(&src[2]) {
+    if let Ok(text) = std::fs::read_to_string(history) {
         #[derive(Deserialize)]
         struct H {
             #[serde(rename = "conversationId")]
@@ -244,7 +267,7 @@ pub fn workspaces() -> HashMap<String, Arc<str>> {
             }
         }
     }
-    for db in &src[..2] {
+    for db in databases {
         if !db.is_file() {
             continue;
         }
@@ -656,5 +679,61 @@ mod tests {
         let before = contents(dir.path());
         assert_eq!(with_db(&p, db_file).unwrap(), std::fs::canonicalize(&p).unwrap());
         assert_eq!(contents(dir.path()), before);
+    }
+
+    #[test]
+    fn duplicate_conversations_keep_the_copy_with_more_events_without_touching_sources() {
+        let dir = TempDir::new().unwrap();
+        let roots: Vec<_> = ["antigravity", "antigravity-ide", "antigravity-cli"]
+            .iter()
+            .map(|name| dir.path().join(name).join("conversations"))
+            .collect();
+        let data: [u8; 13] = [0x0a, 11, 0x8a, 1, 8, 0x12, 6, 0x10, 7, 0x18, 11, 0x28, 13];
+        for (root, count) in roots.iter().zip([1, 3, 2]) {
+            std::fs::create_dir_all(root).unwrap();
+            let conn = Connection::open(root.join("same.db")).unwrap();
+            conn.execute_batch("create table gen_metadata(idx integer, data blob);").unwrap();
+            for idx in 0..count {
+                conn.execute("insert into gen_metadata values (?, ?)", rusqlite::params![idx, data.as_slice()]).unwrap();
+            }
+        }
+        // A distinct conversation in the IDE directory must still be counted.
+        std::fs::copy(roots[0].join("same.db"), roots[1].join("unique.db")).unwrap();
+        let before: Vec<_> = roots.iter().map(|r| contents(r)).collect();
+        let mut parsed: Vec<_> = files(&roots).into_iter().map(|p| {
+            let events = parse_db(&p, &HashMap::new()).unwrap();
+            (p, events)
+        }).collect();
+        for _ in 0..2 {
+            let events = merge(parsed.iter().map(|(p, e)| (p.as_path(), e.as_slice())));
+            assert_eq!(events.len(), 4);
+            assert_eq!(events.iter().filter(|e| &*e.session == "same").count(), 3);
+            assert_eq!(events.iter().map(|e| e.usage.total()).sum::<u64>(), 124);
+            parsed.reverse();
+        }
+        assert_eq!(roots.iter().map(|r| contents(r)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn duplicate_event_count_ties_choose_a_stable_path_instead_of_summing_tokens() {
+        let event = |tokens| Event {
+            tool: Tool::Agy,
+            ts: 1,
+            model: Arc::from("gemini"),
+            session: Arc::from("same"),
+            project: None,
+            usage: Usage { input: tokens, ..Usage::default() },
+        };
+        let legacy = [event(100)];
+        let ide = [event(900)];
+        let paths = [Path::new("antigravity/conversations/same.db"), Path::new("antigravity-ide/conversations/same.db")];
+        for files in [
+            [(paths[0], legacy.as_slice()), (paths[1], ide.as_slice())],
+            [(paths[1], ide.as_slice()), (paths[0], legacy.as_slice())],
+        ] {
+            let events = merge(files);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].usage.total(), 100); // Path ordering keeps the shorter directory first.
+        }
     }
 }

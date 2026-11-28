@@ -19,6 +19,8 @@ OPTIONS
   -d, --days <N>      initial range: 7, 14, 30, 60 or 90 (default 14)
       --json          print one snapshot as JSON and exit
       --once          print one frame as plain text and exit (like top -b)
+      --screenshot <FILE.svg>  save one frame as SVG and exit
+      --size <WxH>    frame size for --once/--screenshot (default 120x40)
       --no-agy-quota  disable agy /usage (also TOKENDEX_NO_AGY_QUOTA=1)
   -h, --help          show this help
   -V, --version       show version
@@ -31,7 +33,7 @@ SOURCES
   claude  ~/.claude/projects/**/*.jsonl          (CLAUDE_CONFIG_DIR)
           ~/.claude/usage.json                 (official 5h / 7d limits)
   codex   ~/.codex/sessions, archived_sessions   (CODEX_HOME)
-  agy     ~/.gemini/antigravity{-cli,}/conversations/*.db  (read without touching agy's files)
+  agy     ~/.gemini/antigravity{-cli,-ide,}/conversations/*.db  (read without touching agy's files)
           agy -p /usage --output-format json   (official limits, every 60s)
 ";
 
@@ -40,11 +42,32 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+fn parse_size(size: &str) -> Option<(u16, u16)> {
+    let (width, height) = size.split_once('x')?;
+    let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+    ((1..=400).contains(&width) && (1..=200).contains(&height)).then_some((width, height))
+}
+
+fn frame_size(size: Option<(u16, u16)>) -> (u16, u16) {
+    size.unwrap_or_else(|| {
+        let (w, h) = terminal_size::terminal_size()
+            .map(|(w, h)| (w.0, h.0))
+            .unwrap_or((120, 40));
+        let env = |k: &str| std::env::var(k).ok()?.parse::<u16>().ok();
+        (
+            env("COLUMNS").unwrap_or(w).min(400),
+            env("LINES").unwrap_or(h).min(200),
+        )
+    })
+}
+
 fn main() {
     let mut refresh = 2u64;
     let mut days = 14usize;
     let mut json = false;
     let mut once = false;
+    let mut screenshot = None;
+    let mut size = None;
     let mut agy_quota = std::env::var_os("TOKENDEX_NO_AGY_QUOTA").is_none_or(|v| v != "1");
 
     let mut args = std::env::args().skip(1);
@@ -60,6 +83,20 @@ fn main() {
             }
             "--json" => json = true,
             "--once" => once = true,
+            "--screenshot" => {
+                screenshot = Some(
+                    args.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                        .unwrap_or_else(|| die("--screenshot needs an SVG file path")),
+                );
+            }
+            "--size" => {
+                size = Some(
+                    args.next()
+                        .and_then(|s| parse_size(&s))
+                        .unwrap_or_else(|| die("--size needs WxH between 1x1 and 400x200")),
+                );
+            }
             "--no-agy-quota" => agy_quota = false,
             "-r" | "--refresh" => {
                 refresh = args
@@ -79,6 +116,12 @@ fn main() {
         }
     }
 
+    if json && screenshot.is_some() {
+        die("--json and --screenshot cannot be combined");
+    }
+    if size.is_some() && !once && screenshot.is_none() {
+        die("--size needs --once or --screenshot");
+    }
     if json {
         let mut scanner = scan::Scanner::default();
         scanner.refresh();
@@ -89,18 +132,19 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
     }
-    if once {
-        let (w, h) = terminal_size::terminal_size()
-            .map(|(w, h)| (w.0, h.0))
-            .unwrap_or((120, 40));
-        let env = |k: &str| std::env::var(k).ok()?.parse::<u16>().ok();
-        let w = env("COLUMNS").unwrap_or(w).min(400);
-        let h = env("LINES").unwrap_or(h).min(200);
+    if once || screenshot.is_some() {
+        let (w, h) = frame_size(size);
         let opts = tui::Opts {
             refresh: Duration::from_secs(refresh),
             days,
             agy_quota,
         };
+        if let Some(path) = screenshot {
+            let svg = tui::screenshot(&opts, w, h);
+            std::fs::write(&path, svg)
+                .unwrap_or_else(|e| die(&format!("cannot write '{path}': {e}")));
+            return;
+        }
         let frame = tui::once(&opts, w, h);
         let _ = std::io::stdout().lock().write_all(frame.as_bytes());
         return;

@@ -2,6 +2,7 @@
 //! redraws every tick and handles keys.
 
 mod draw;
+mod screenshot;
 mod theme;
 
 use crate::model::{Collected, Tool};
@@ -354,10 +355,24 @@ fn spawn_worker(refresh: Duration, agy_quota: bool) -> (Receiver<Msg>, Wake) {
 
 /// Render a single frame as plain text (like `top -b`), for scripts and checks.
 pub fn once(opts: &Opts, width: u16, height: u16) -> String {
+    if width == 0 || height == 0 {
+        return String::new();
+    }
+    buffer_text(&snapshot_buffer(opts, width, height))
+}
+
+/// Export the same single frame as `--once`, with its colours and cell geometry.
+pub fn screenshot(opts: &Opts, width: u16, height: u16) -> String {
+    screenshot::to_svg(&snapshot_buffer(opts, width, height))
+}
+
+fn snapshot_buffer(opts: &Opts, width: u16, height: u16) -> ratatui::buffer::Buffer {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     if width == 0 || height == 0 {
-        return String::new();
+        return ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(
+            0, 0, width, height,
+        ));
     }
     let mut scanner = Scanner::default();
     let t = Instant::now();
@@ -370,12 +385,10 @@ pub fn once(opts: &Opts, width: u16, height: u16) -> String {
     app.data = Some(data);
     app.changed_at = Some(Instant::now());
     app.rebuild();
-    let mut term = match Terminal::new(TestBackend::new(width, height)) {
-        Ok(t) => t,
-        Err(_) => return String::new(),
-    };
-    let _ = term.draw(|f| draw::draw(f, &mut app));
-    buffer_text(term.backend().buffer())
+    // TestBackend's error type is Infallible, including for draw().
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|f| draw::draw(f, &mut app)).unwrap();
+    term.backend().buffer().clone()
 }
 
 fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {

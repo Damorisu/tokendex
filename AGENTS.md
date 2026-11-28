@@ -46,6 +46,15 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - 화면은 60~220칸 어디서도 넘치거나 패닉하지 않아야 한다. 렌더 테스트가 여러 크기를 검사한다.
 - 집계 방식을 바꾸면 Python 등으로 독립 계산해서 숫자를 대조한다.
 
+## 스크린샷 증거 (필수)
+
+에이전트끼리 화면을 두고 상의할 수 있도록, **화면에 영향을 주는 변경은 항상 스크린샷으로 증거를 남긴다.**
+
+- 만들기: `scripts/shot.sh <label>` → `docs/screenshots/<label>-80x30.png`, `<label>-140x45.png`. tokendex가 자기 화면을 SVG로 그리고(`--screenshot`) PNG로 바꾼다. PNG 변환이 막힌 환경(codex 샌드박스 등)에서는 SVG가 남으니 claude가 변환한다.
+- 워커의 `.runs/<역할>.out.md`, claude의 보고, 작업 기록에 스크린샷 경로를 적는다. 바꾸기 전과 후를 비교할 때는 label에 `before-`/`after-`를 붙인다.
+- 검토하는 쪽은 숫자·텍스트만 보지 말고 스크린샷을 열어 확인한다(claude는 Read로 PNG를 본다).
+- 스크린샷은 커밋한다. 실데이터(프로젝트·모델 이름, 토큰 수)가 들어가므로 저장소를 공개하기 전에는 지운다.
+
 ## 작업 방식
 
 - 공통 워크플로(`~/.claude/skills/workflow`)를 따른다: `orch quota` 단계에 따라 조사는 agy, 실행·검토는 codex에게 넘긴다.
@@ -74,6 +83,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
   - Claude 남은 양은 statusline이 남기는 `usage.json`에서 읽는다.
   - Codex 집계는 누적 차이 방식으로 한다(Python 재현값 1,543,102,754와 일치).
   - agy 남은 양은 `agy /usage`로 읽는다.
+- **v0.1이 만든 agy `-shm`/빈 `-wal` 225쌍**: 사용자가 삭제를 허락했지만, 확인해 보니 이미 없었다. agy가 DB를 열었다 닫을 때 SQLite가 스스로 정리한 것으로 보인다. `antigravity-ide/`의 4쌍은 IDE가 만든 것(08/30, 11/23)이라 두었다.
+- **스크린샷 증거 도입 (진행 중)**: 사용자 지시("에이전트끼리 잘 상의할 수 있도록 항상 스크린샷으로 증거를 남겨라"). codex가 `--screenshot`과 `scripts/shot.sh`를 만들고 있다. 같은 작업에서 빠져 있던 agy 출처 `~/.gemini/antigravity-ide/conversations`를 추가한다(같은 대화 ID 중복 제거).
 - **남은 문제**
-  - v0.1이 agy DB를 일반 읽기 전용으로 열어서 agy 대화 폴더 두 곳에 `-shm`/빈 `-wal` 225쌍(21:05, 21:20 생성)을 만들었다. 지우려면 사용자 허락이 필요하다(아직 받지 않음).
   - `orch close`는 `.runs/`를 통째로 지운다. 다음 워커의 입력 파일은 close 뒤에 써야 한다.

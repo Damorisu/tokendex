@@ -209,7 +209,9 @@ impl Scanner {
         codex_files.sort_by(|a, b| a.0.cmp(b.0));
         let (codex_events, codex_limits) = codex::merge(codex_files.into_iter().map(|(_, f)| f));
         events.extend(codex_events);
-        events.extend(self.agy.values().flat_map(|e| e.data.iter().cloned()));
+        events.extend(agy::merge(
+            self.agy.iter().map(|(p, e)| (p.as_path(), e.data.as_slice())),
+        ));
         let info = |i: usize, n: usize| SourceInfo {
             found: self.found[i],
             files: n,
