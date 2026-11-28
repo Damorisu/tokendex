@@ -10,11 +10,8 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Axis, Block, BorderType, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Widget,
-};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Widget};
 use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -261,7 +258,7 @@ fn block_number(text: &str) -> [String; 3] {
             '9' => ["█▀█", "▀▀█", "▄▄█"],
             '.' => [" ", " ", "▄"],
             'K' => ["█ █", "██ ", "█ █"],
-            'M' => ["█▄█", "█▀█", "█ █"],
+            'M' => ["█▄ ▄█", "█ ▀ █", "█   █"],
             'B' => ["█▀▄", "█▀▄", "█▄▀"],
             _ => [" ", " ", " "],
         };
@@ -286,41 +283,9 @@ fn tool_legend() -> Line<'static> {
 
 fn draw_live_chart(f: &mut Frame, area: Rect, r: &Report) {
     let block = panel(Span::styled(" 60m · tokens/min ", bold())).title_bottom(tool_legend());
-    let points: [Vec<(f64, f64)>; 3] = std::array::from_fn(|t| {
-        r.tools[t]
-            .minutes
-            .iter()
-            .enumerate()
-            .map(|(m, &tokens)| ((m as i64 + 1 - SPARK_MIN as i64) as f64, tokens as f64))
-            .collect()
-    });
-    let max = r.tools.iter().flat_map(|s| s.minutes).max().unwrap_or(0);
-    let top = nice_ceil(max);
-    let data = Tool::ALL
-        .into_iter()
-        .map(|t| {
-            Dataset::default()
-                .data(&points[t.idx()])
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(tool(t.idx()))
-        })
-        .collect::<Vec<_>>();
-    let chart = Chart::new(data)
-        .block(block)
-        .x_axis(
-            Axis::default()
-                .bounds([-60.0, 0.0])
-                .style(Style::new().fg(AXIS))
-                .labels(["-60m", "-30m", "now"].map(|s| Line::styled(s, dim()))),
-        )
-        .y_axis(
-            Axis::default()
-                .bounds([0.0, top as f64])
-                .style(Style::new().fg(AXIS))
-                .labels([Line::styled("0", dim()), Line::styled(human(top), dim())]),
-        );
-    f.render_widget(chart, area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(MinuteChart { r }, inner);
 }
 
 fn gauge(frac: f64, cells: usize, c: Color) -> Vec<Span<'static>> {
@@ -776,6 +741,10 @@ struct StackChart<'a> {
     r: &'a Report,
 }
 
+struct MinuteChart<'a> {
+    r: &'a Report,
+}
+
 fn put(buf: &mut Buffer, x: u16, y: u16, sym: &str, fg: Option<Color>, bg: Option<Color>) {
     if let Some(c) = buf.cell_mut((x, y)) {
         c.set_symbol(sym);
@@ -784,6 +753,72 @@ fn put(buf: &mut Buffer, x: u16, y: u16, sym: &str, fg: Option<Color>, bg: Optio
         }
         if let Some(bg) = bg {
             c.set_bg(bg);
+        }
+    }
+}
+
+impl Widget for MinuteChart<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        const LABEL: u16 = 7;
+        if area.height < 3 || area.width < LABEL + 6 {
+            return;
+        }
+        let rows = usize::from(area.height - 2);
+        let plot_w = usize::from(area.width - LABEL - 1).min(SPARK_MIN);
+        // One cell is one minute. Keep now at the right edge, cropping old minutes.
+        let plot_x = area.right() - plot_w as u16;
+        let axis_x = plot_x - 1;
+        let label_x = axis_x - LABEL;
+        let values: Vec<[u64; 3]> = (SPARK_MIN - plot_w..SPARK_MIN)
+            .map(|m| std::array::from_fn(|t| self.r.tools[t].minutes[m]))
+            .collect();
+        let top = nice_ceil(
+            values
+                .iter()
+                .map(|v| v.iter().fold(0u64, |a, b| a.saturating_add(*b)))
+                .max()
+                .unwrap_or(0),
+        );
+        let cols: Vec<_> = values.iter().map(|v| stack_heights(v, rows, top)).collect();
+        for row in 0..rows {
+            let y = area.y + (rows - 1 - row) as u16;
+            let is_top = row == rows - 1;
+            if is_top {
+                let label = ellipsize(&human(top), 6);
+                buf.set_string(label_x, y, format!("{label:>6}"), dim());
+            }
+            put(
+                buf,
+                axis_x,
+                y,
+                if is_top { "┤" } else { "│" },
+                Some(AXIS),
+                None,
+            );
+            if is_top {
+                buf.set_string(plot_x, y, "┈".repeat(plot_w), Style::new().fg(GRID));
+            }
+            for (m, cum) in cols.iter().enumerate() {
+                stack_cell(buf, plot_x + m as u16, y, cum, row);
+            }
+        }
+        let base_y = area.y + rows as u16;
+        buf.set_string(label_x, base_y, format!("{:>6}", 0), dim());
+        put(buf, axis_x, base_y, "└", Some(AXIS), None);
+        buf.set_string(plot_x, base_y, "─".repeat(plot_w), Style::new().fg(AXIS));
+
+        let label_y = base_y + 1;
+        let now_x = plot_w - "now".len();
+        buf.set_string(plot_x + now_x as u16, label_y, "now", dim());
+        let start = format!("-{plot_w}m");
+        if start.len() < now_x {
+            buf.set_string(plot_x, label_y, &start, dim());
+        }
+        if plot_w > 30 {
+            let mid = plot_w - 30;
+            if mid > start.len() && mid + "-30m".len() < now_x {
+                buf.set_string(plot_x + mid as u16, label_y, "-30m", dim());
+            }
         }
     }
 }
@@ -815,22 +850,9 @@ impl Widget for StackChart<'_> {
             .max()
             .unwrap_or(0);
         let top = nice_ceil(max);
-        let scale = (rows * 8) as f64 / top as f64;
         let cols: Vec<[usize; 3]> = shown
             .iter()
-            .map(|(_, v)| {
-                let mut acc = 0u64;
-                let mut cum = [0usize; 3];
-                for k in 0..3 {
-                    acc = acc.saturating_add(v[k]);
-                    cum[k] = ((acc as f64 * scale).round() as usize).min(rows * 8);
-                }
-                if acc > 0 && cum[2] == 0 {
-                    let first = (0..3).find(|&k| v[k] > 0).unwrap_or(0);
-                    cum[first..].iter_mut().for_each(|x| *x = 1);
-                }
-                cum
-            })
+            .map(|(_, v)| stack_heights(v, rows, top))
             .collect();
 
         let mid = (rows / 2).saturating_sub(1);
@@ -885,6 +907,22 @@ impl Widget for StackChart<'_> {
             }
         }
     }
+}
+
+/// Cumulative tool heights in eighths of a cell, shared by daily and minute bars.
+fn stack_heights(values: &[u64; 3], rows: usize, top: u64) -> [usize; 3] {
+    let scale = (rows * 8) as f64 / top as f64;
+    let mut acc = 0u64;
+    let mut cum = [0usize; 3];
+    for k in 0..3 {
+        acc = acc.saturating_add(values[k]);
+        cum[k] = ((acc as f64 * scale).round() as usize).min(rows * 8);
+    }
+    if acc > 0 && cum[2] == 0 {
+        let first = (0..3).find(|&k| values[k] > 0).unwrap_or(0);
+        cum[first..].iter_mut().for_each(|x| *x = 1);
+    }
+    cum
 }
 
 /// One cell of a stacked column: the eighth-block glyph is the lower segment (fg),
@@ -1147,6 +1185,106 @@ mod tests {
         );
         assert_eq!(text.lines().count(), h as usize);
         text
+    }
+
+    #[test]
+    fn unit_glyphs_have_distinct_m_peak_k_arms_and_b_bowls() {
+        for (unit, width, pixels) in [
+            (
+                'M',
+                5,
+                ["#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#"],
+            ),
+            ('K', 3, ["#.#", "#.#", "##.", "##.", "#.#", "#.#"]),
+            ('B', 3, ["##.", "#.#", "##.", "#.#", "#.#", "##."]),
+        ] {
+            let rows = block_number(&unit.to_string());
+            assert!(rows.iter().all(|row| row.width() == width));
+            let mut actual = Vec::new();
+            for row in &rows {
+                for half in 0..2 {
+                    actual.push(
+                        row.chars()
+                            .map(|c| match c {
+                                '█' => '#',
+                                '▀' if half == 0 => '#',
+                                '▄' if half == 1 => '#',
+                                _ => '.',
+                            })
+                            .collect::<String>(),
+                    );
+                }
+            }
+            assert_eq!(actual, pixels, "{unit}");
+            for other in "0123456789KMB".chars().filter(|&c| c != unit) {
+                assert_ne!(rows, block_number(&other.to_string()), "{unit} vs {other}");
+            }
+        }
+        let number = block_number("78.0M");
+        assert!(number.iter().all(|row| row.width() == 19));
+    }
+
+    #[test]
+    fn minute_bars_use_one_cell_per_minute_and_scale_the_stacked_total() {
+        let mut app = app_with_data(0);
+        let r = app.report.as_mut().unwrap();
+        for s in &mut r.tools {
+            s.minutes[0] = 10;
+        }
+        r.tools[0].minutes[1] = 5;
+        r.tools[1].minutes[1] = 5;
+        r.tools[0].minutes[59] = 5;
+        for width in [68, 88, 128] {
+            let area = Rect::new(3, 2, width, 5);
+            let mut buf = Buffer::empty(Rect::new(0, 0, area.right(), area.bottom()));
+            MinuteChart { r }.render(area, &mut buf);
+            let x = area.right() - 60;
+            for (y, t) in [(2, 2), (3, 1), (4, 0)] {
+                assert_eq!(buf[(x, y)].symbol(), "█");
+                assert_eq!(buf[(x, y)].fg, TOOL[t]);
+            }
+            assert_eq!(buf[(x + 1, 4)].symbol(), "▄");
+            assert_eq!(buf[(x + 1, 4)].fg, TOOL[0]);
+            assert_eq!(buf[(x + 1, 4)].bg, TOOL[1]);
+            assert_eq!(buf[(x + 59, 4)].symbol(), "▄");
+            assert_eq!(buf[(x + 59, 4)].fg, TOOL[0]);
+            assert!(buf.content().iter().all(|c| {
+                !c.symbol()
+                    .chars()
+                    .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+            }));
+            let text = super::super::buffer_text(&buf);
+            assert!(text.lines().nth(2).unwrap().contains("30 ┤"), "{text}");
+            let labels = text.lines().last().unwrap();
+            assert!(labels.contains("-60m"));
+            assert!(labels.contains("-30m"));
+            assert!(labels.ends_with("now"));
+        }
+    }
+
+    #[test]
+    fn narrow_minute_bars_crop_old_minutes_and_keep_small_activity_visible() {
+        let mut app = app_with_data(0);
+        let r = app.report.as_mut().unwrap();
+        r.tools[0].minutes[29] = 1_000_000; // Just outside the visible 30 minutes.
+        r.tools[0].minutes[30] = 1;
+        r.tools[1].minutes[59] = 10;
+        r.tools[2].minutes[59] = 20;
+        let area = Rect::new(3, 2, 38, 5);
+        let mut buf = Buffer::empty(Rect::new(0, 0, area.right(), area.bottom()));
+        MinuteChart { r }.render(area, &mut buf);
+        let x = area.x + 8;
+        assert_eq!(buf[(x, 4)].symbol(), "▁");
+        assert_eq!(buf[(x, 4)].fg, TOOL[0]);
+        assert_eq!(buf[(x + 29, 4)].fg, TOOL[1]);
+        assert_eq!(buf[(x + 29, 3)].fg, TOOL[2]);
+        assert_eq!(buf[(x + 29, 2)].fg, TOOL[2]);
+        let text = super::super::buffer_text(&buf);
+        assert!(text.lines().nth(2).unwrap().contains("30 ┤"), "{text}");
+        let labels = text.lines().last().unwrap();
+        assert!(labels.contains("-30m"));
+        assert!(labels.ends_with("now"));
+        assert!(!labels.contains("-60m"));
     }
 
     #[test]

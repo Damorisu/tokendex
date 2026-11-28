@@ -45,6 +45,7 @@ pub(super) fn to_svg(buf: &Buffer) -> String {
     }
 
     svg.push_str("<g font-family=\"Menlo, monospace\" font-size=\"16\">\n");
+    let mut blocks = Vec::new();
     for y in 0..buf.area.height {
         let mut x = 0;
         while x < buf.area.width {
@@ -58,7 +59,7 @@ pub(super) fn to_svg(buf: &Buffer) -> String {
                 let mut chars = symbol.chars();
                 let single = chars.next().filter(|_| chars.next().is_none());
                 match single {
-                    Some(ch @ '\u{2580}'..='\u{259f}') => block(&mut svg, ch, px, py, fg),
+                    Some(ch @ '\u{2580}'..='\u{259f}') => block(&mut blocks, ch, x, y, fg),
                     Some(ch @ '\u{2800}'..='\u{28ff}') => braille(&mut svg, ch, px, py, fg),
                     _ => {
                         let weight = if cell.modifier.contains(Modifier::BOLD) {
@@ -80,6 +81,7 @@ pub(super) fn to_svg(buf: &Buffer) -> String {
             x += cells as u16;
         }
     }
+    paint_blocks(&mut svg, blocks);
     svg.push_str("</g>\n</svg>\n");
     svg
 }
@@ -91,31 +93,68 @@ fn rect(svg: &mut String, x: f64, y: f64, w: f64, h: f64, colour: u32, opacity: 
     );
 }
 
-fn block(svg: &mut String, ch: char, x: f64, y: f64, fg: u32) {
-    let mut paint = |dx, dy, w, h, opacity| rect(svg, x + dx, y + dy, w, h, fg, opacity);
+// Integer eighth-cell coordinates keep neighbouring edges exact while merging.
+struct BlockRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    colour: u32,
+    opacity: u8,
+}
+
+fn paint_blocks(svg: &mut String, mut blocks: Vec<BlockRect>) {
+    blocks.sort_unstable_by_key(|r| (r.y, r.h, r.colour, r.opacity, r.x));
+    let mut runs: Vec<BlockRect> = Vec::new();
+    for r in blocks {
+        if let Some(last) = runs.last_mut()
+            && (last.y, last.h, last.colour, last.opacity) == (r.y, r.h, r.colour, r.opacity)
+            && last.x + last.w == r.x
+        {
+            last.w += r.w;
+        } else {
+            runs.push(r);
+        }
+    }
+    for r in runs {
+        rect(
+            svg,
+            f64::from(r.x) * CELL_WIDTH / 8.0,
+            f64::from(r.y) * CELL_HEIGHT / 8.0,
+            f64::from(r.w) * CELL_WIDTH / 8.0,
+            f64::from(r.h) * CELL_HEIGHT / 8.0,
+            r.colour,
+            f64::from(r.opacity) / 4.0,
+        );
+    }
+}
+
+fn block(blocks: &mut Vec<BlockRect>, ch: char, x: u16, y: u16, fg: u32) {
+    let mut paint = |dx, dy, w, h, opacity| {
+        blocks.push(BlockRect {
+            x: u32::from(x) * 8 + dx,
+            y: u32::from(y) * 8 + dy,
+            w,
+            h,
+            colour: fg,
+            opacity,
+        });
+    };
     match ch {
-        '▀' => paint(0.0, 0.0, CELL_WIDTH, CELL_HEIGHT / 2.0, 1.0),
+        '▀' => paint(0, 0, 8, 4, 4),
         '\u{2581}'..='\u{2588}' => {
-            let h = f64::from(ch as u32 - 0x2580) * CELL_HEIGHT / 8.0;
-            paint(0.0, CELL_HEIGHT - h, CELL_WIDTH, h, 1.0);
+            let h = ch as u32 - 0x2580;
+            paint(0, 8 - h, 8, h, 4);
         }
         '\u{2589}'..='\u{258f}' => {
-            let w = f64::from(0x2590 - ch as u32) * CELL_WIDTH / 8.0;
-            paint(0.0, 0.0, w, CELL_HEIGHT, 1.0);
+            paint(0, 0, 0x2590 - ch as u32, 8, 4);
         }
-        '▐' => paint(CELL_WIDTH / 2.0, 0.0, CELL_WIDTH / 2.0, CELL_HEIGHT, 1.0),
+        '▐' => paint(4, 0, 4, 8, 4),
         '\u{2591}'..='\u{2593}' => {
-            let opacity = f64::from(ch as u32 - 0x2590) / 4.0;
-            paint(0.0, 0.0, CELL_WIDTH, CELL_HEIGHT, opacity);
+            paint(0, 0, 8, 8, (ch as u32 - 0x2590) as u8);
         }
-        '▔' => paint(0.0, 0.0, CELL_WIDTH, CELL_HEIGHT / 8.0, 1.0),
-        '▕' => paint(
-            CELL_WIDTH * 7.0 / 8.0,
-            0.0,
-            CELL_WIDTH / 8.0,
-            CELL_HEIGHT,
-            1.0,
-        ),
+        '▔' => paint(0, 0, 8, 1, 4),
+        '▕' => paint(7, 0, 1, 8, 4),
         '\u{2596}'..='\u{259f}' => {
             // Quadrant bits: upper left, upper right, lower left, lower right.
             let masks = [
@@ -124,13 +163,7 @@ fn block(svg: &mut String, ch: char, x: f64, y: f64, fg: u32) {
             let mask = masks[ch as usize - 0x2596];
             for bit in 0..4 {
                 if mask & (1 << bit) != 0 {
-                    paint(
-                        f64::from(bit % 2) * CELL_WIDTH / 2.0,
-                        f64::from(bit / 2) * CELL_HEIGHT / 2.0,
-                        CELL_WIDTH / 2.0,
-                        CELL_HEIGHT / 2.0,
-                        1.0,
-                    );
+                    paint(bit % 2 * 4, bit / 2 * 4, 4, 4, 4);
                 }
             }
         }
@@ -258,19 +291,17 @@ mod tests {
     fn block_elements_use_exact_eighths_halves_and_quadrants() {
         let buf = Buffer::with_lines(["▀▄█▏▉▐░▒▓▔▕▟"]);
         let svg = to_svg(&buf);
-        assert_eq!(svg.matches("<rect ").count(), 15);
+        assert_eq!(svg.matches("<rect ").count(), 13);
         assert!(!svg.contains("<text "));
         for geometry in [
             "x=\"9.60\" y=\"10.00\" width=\"9.60\" height=\"10.00\"",
-            "x=\"19.20\" y=\"0.00\" width=\"9.60\" height=\"20.00\"",
-            "x=\"28.80\" y=\"0.00\" width=\"1.20\" height=\"20.00\"",
+            "x=\"19.20\" y=\"0.00\" width=\"10.80\" height=\"20.00\"",
             "x=\"38.40\" y=\"0.00\" width=\"8.40\" height=\"20.00\"",
             "x=\"52.80\" y=\"0.00\" width=\"4.80\" height=\"20.00\"",
             "x=\"86.40\" y=\"0.00\" width=\"9.60\" height=\"2.50\"",
             "x=\"104.40\" y=\"0.00\" width=\"1.20\" height=\"20.00\"",
             "x=\"110.40\" y=\"0.00\" width=\"4.80\" height=\"10.00\"",
-            "x=\"105.60\" y=\"10.00\" width=\"4.80\" height=\"10.00\"",
-            "x=\"110.40\" y=\"10.00\" width=\"4.80\" height=\"10.00\"",
+            "x=\"105.60\" y=\"10.00\" width=\"9.60\" height=\"10.00\"",
         ] {
             assert!(svg.contains(geometry), "missing {geometry}: {svg}");
         }
@@ -280,6 +311,43 @@ mod tests {
             let svg = to_svg(&buf);
             assert!(!svg.contains("<text "));
             assert!(svg.matches("<rect ").count() >= 2);
+        }
+    }
+
+    #[test]
+    fn adjacent_full_partial_and_shaded_blocks_share_horizontal_rectangles() {
+        let svg = to_svg(&Buffer::with_lines(["████▄▄▄▄▀▀▀▀▁▁▁▁░░░░"]));
+        assert_eq!(svg.matches("<rect ").count(), 6); // One background + five block runs.
+        for geometry in [
+            "x=\"0.00\" y=\"0.00\" width=\"38.40\" height=\"20.00\"",
+            "x=\"38.40\" y=\"10.00\" width=\"38.40\" height=\"10.00\"",
+            "x=\"76.80\" y=\"0.00\" width=\"38.40\" height=\"10.00\"",
+            "x=\"115.20\" y=\"17.50\" width=\"38.40\" height=\"2.50\"",
+            "x=\"153.60\" y=\"0.00\" width=\"38.40\" height=\"20.00\" fill=\"#efefef\" fill-opacity=\"0.25\"",
+        ] {
+            assert!(svg.contains(geometry), "missing {geometry}: {svg}");
+        }
+    }
+
+    #[test]
+    fn block_runs_stop_at_gaps_colour_changes_and_hidden_cells() {
+        let mut buf = Buffer::with_lines(["████ ████"]);
+        for x in 0..2 {
+            buf[(x, 0)].set_fg(Color::Rgb(0xe7, 0x66, 0x24));
+        }
+        for x in 2..4 {
+            buf[(x, 0)].set_fg(Color::Rgb(0x33, 0x8c, 0xed));
+        }
+        buf[(7, 0)].set_style(Style::new().add_modifier(Modifier::HIDDEN));
+        let svg = to_svg(&buf);
+        assert_eq!(svg.matches("<rect ").count(), 5); // Background + four separate runs.
+        for geometry in [
+            "x=\"0.00\" y=\"0.00\" width=\"19.20\" height=\"20.00\" fill=\"#e76624\"",
+            "x=\"19.20\" y=\"0.00\" width=\"19.20\" height=\"20.00\" fill=\"#338ced\"",
+            "x=\"48.00\" y=\"0.00\" width=\"19.20\" height=\"20.00\" fill=\"#efefef\"",
+            "x=\"76.80\" y=\"0.00\" width=\"9.60\" height=\"20.00\" fill=\"#efefef\"",
+        ] {
+            assert!(svg.contains(geometry), "missing {geometry}: {svg}");
         }
     }
 
