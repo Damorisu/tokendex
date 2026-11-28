@@ -1,5 +1,3 @@
-//! Shared data model: every source is normalised into `Event`s.
-
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -33,10 +31,8 @@ impl Tool {
     }
 }
 
-/// Token counts, normalised so the four fields never overlap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Uncached input tokens.
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -66,11 +62,9 @@ impl Usage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub tool: Tool,
-    /// Unix seconds.
     pub ts: i64,
     pub model: Arc<str>,
     pub session: Arc<str>,
-    /// Working directory name the session ran in, when the log records it.
     pub project: Option<Arc<str>>,
     pub usage: Usage,
 }
@@ -82,7 +76,6 @@ pub struct RateWindow {
     pub resets_at: Option<i64>,
 }
 
-/// A tool's officially reported plan limits and their observation time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateSnapshot {
     pub ts: i64,
@@ -120,10 +113,8 @@ pub struct SourceInfo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collected {
     pub events: Vec<Event>,
-    /// Tool order: Claude, Codex, agy.
     pub limits: [Option<RateSnapshot>; 3],
     pub agy_quota_status: AgyQuotaStatus,
-    /// Separate allowance for Claude/GPT models accessed through agy.
     pub agy_third_party_limits: Option<RateSnapshot>,
     pub sources: [SourceInfo; 3],
 }
@@ -134,12 +125,10 @@ pub fn parse_ts(s: &str) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-/// Byte-substring search, used to skip JSON lines before parsing them.
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Last path component of a working directory, used as the project name.
 pub fn project_name(cwd: &str) -> Option<Arc<str>> {
     let name = cwd.trim_end_matches('/').rsplit('/').next()?;
     (!name.is_empty()).then(|| Arc::from(name))

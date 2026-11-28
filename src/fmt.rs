@@ -1,9 +1,6 @@
-//! Number, time and text formatting shared by the views.
-
 use chrono::NaiveDate;
 use unicode_width::UnicodeWidthStr;
 
-/// 3 significant digits: 950, 12.3K, 1.23M, 45.6M, 2.46B.
 pub fn human(n: u64) -> String {
     let f = n as f64;
     let (v, s) = match n {
@@ -25,7 +22,6 @@ pub fn human_f(n: f64) -> String {
     human(n.max(0.0).round() as u64)
 }
 
-/// Countdown: 2h13m, 45m, 3d4h.
 pub fn dur(secs: i64) -> String {
     if secs <= 0 {
         return "now".into();
@@ -40,7 +36,6 @@ pub fn dur(secs: i64) -> String {
     }
 }
 
-/// Elapsed time, one unit: 5s, 12m, 3h, 4d.
 pub fn ago(secs: i64) -> String {
     let s = secs.max(0);
     match s {
@@ -51,8 +46,6 @@ pub fn ago(secs: i64) -> String {
     }
 }
 
-/// Round up to a clean value (1, 2, 2.5, 3, 4, 5, 6, 8 × 10^k) whose half is
-/// also clean, so both axis labels read well without wasting headroom.
 pub fn nice_ceil(v: u64) -> u64 {
     let v = v.max(1);
     let mut p = 1u64;
@@ -72,7 +65,6 @@ pub fn md(d: NaiveDate) -> String {
     d.format("%-m/%-d").to_string()
 }
 
-/// Cut to `width` terminal cells, ending with `…` when shortened.
 pub fn ellipsize(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();

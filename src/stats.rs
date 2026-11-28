@@ -1,26 +1,18 @@
-//! Aggregation: turns raw events into everything the dashboard draws.
-
 use crate::model::{AgyQuotaStatus, Collected, RateSnapshot, RateWindow, SourceInfo, Tool, Usage};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const BLOCK_SECS: i64 = 5 * 3600;
-/// A session counts as live when it logged usage this recently.
 pub const LIVE_SECS: i64 = 120;
-/// Minutes of per-minute history kept for the live chart and tool cards.
 pub const SPARK_MIN: usize = 60;
-/// Load-average style windows, in minutes.
 pub const RATE_WINDOWS: [i64; 3] = [1, 5, 15];
 
-/// A 5-hour usage window, Claude-style: starts at the hour of the first event
-/// after the previous window ended.
 #[derive(Clone, Copy, Default)]
 pub struct Block {
     pub tokens: u64,
     pub start: i64,
     pub active: bool,
-    /// Largest window ever seen (including the current one).
     pub peak: u64,
 }
 
@@ -34,11 +26,8 @@ pub struct ToolStats {
     pub sessions_range: usize,
     pub live: usize,
     pub block: Block,
-    /// Tokens per minute over RATE_WINDOWS.
     pub rate: [f64; 3],
-    /// Tokens per minute for the last SPARK_MIN minutes, oldest first.
     pub minutes: [u64; SPARK_MIN],
-    /// Primary / secondary officially reported windows.
     pub windows: [Option<WindowStats>; 2],
 }
 
@@ -66,7 +55,6 @@ pub struct WindowStats {
     pub used_percent: f64,
     pub window_minutes: u64,
     pub resets_at: Option<i64>,
-    /// Unknown when the source did not report the official window boundaries.
     pub tokens: Option<u64>,
     pub remaining_tokens: Option<f64>,
     pub eta_minutes: Option<f64>,
@@ -137,7 +125,6 @@ pub struct SessionRow {
     pub first: i64,
     pub last: i64,
     pub usage: Usage,
-    /// Tokens in 5-minute buckets over the last hour, oldest first.
     pub hour: [u64; 12],
 }
 
@@ -471,7 +458,6 @@ mod tests {
             }
         }
         c.events.push(event(Tool::Agy, now - 1, 9999));
-        // The selected display range must not restrict official 7d windows.
         let r = build(&c, 1, now);
         for tool in [Tool::Claude, Tool::Codex] {
             let s = &r.tools[tool.idx()];

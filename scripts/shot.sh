@@ -64,8 +64,6 @@ for shot in "${shots[@]}"; do
     if (( rows * 20 > long_side )); then
         long_side=$(( rows * 20 ))
     fi
-    # Quick Look thumbnails are square and crop anything wider than tall, so
-    # convert a copy whose canvas is square; the empty area is trimmed below.
     square="$shot_tmp/${shot}-square.svg"
     sed -E "1s/width=\"[0-9.]+\" height=\"[0-9.]+\" viewBox=\"0 0 [0-9.]+ [0-9.]+\"/width=\"${long_side}\" height=\"${long_side}\" viewBox=\"0 0 ${long_side} ${long_side}\"/" \
         "$svg" > "$square"

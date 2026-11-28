@@ -1,5 +1,3 @@
-//! Minimal schema-less protobuf wire-format reader (enough to pull a few fields).
-
 pub enum Val<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
@@ -22,7 +20,6 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
     None
 }
 
-/// Decode one message level. Returns `None` if the bytes are not valid protobuf.
 pub fn fields(b: &[u8]) -> Option<Vec<(u64, Val<'_>)>> {
     let mut i = 0;
     let mut out = Vec::new();

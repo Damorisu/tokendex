@@ -1,9 +1,3 @@
-//! Claude Code: `~/.claude/projects/**/*.jsonl`, one `usage` per assistant message.
-//!
-//! A message is streamed as several lines that repeat the same usage, and resumed
-//! sessions copy old lines into a new file, so events are de-duplicated globally by
-//! `message.id + requestId` when the files are merged.
-
 use super::{LineCursor, home, read_new_lines};
 use crate::model::{
     Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name,
@@ -59,7 +53,6 @@ pub fn roots() -> Vec<PathBuf> {
     roots.into_iter().filter(|r| r.is_dir()).collect()
 }
 
-/// Usage snapshots live beside the configuration, independently of transcripts.
 pub fn usage_files() -> Vec<PathBuf> {
     usage_paths(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(), &home())
 }
@@ -121,11 +114,9 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// One transcript file, read incrementally as it grows.
 pub struct ClaudeFile {
     cursor: LineCursor,
     fallback_session: Arc<str>,
-    /// (dedupe key, event); an empty key means "never de-duplicate".
     pub events: Vec<(String, Event)>,
 }
 
@@ -155,7 +146,6 @@ impl ClaudeFile {
     }
 }
 
-/// Merge every file's events, keeping one copy of each streamed message.
 pub fn merge<'a>(files: impl Iterator<Item = &'a ClaudeFile>) -> Vec<Event> {
     let mut unique: HashMap<&str, &Event> = HashMap::new();
     let mut events = Vec::new();

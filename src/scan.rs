@@ -1,6 +1,3 @@
-//! Incremental scanner. Remembers every log file's size and mtime and only re-reads
-//! what changed: growing JSONL files are read from where the last pass stopped.
-
 use crate::model::{Collected, Event, RateSnapshot, SourceInfo};
 use crate::sources::{agy, claude, codex};
 use rayon::prelude::*;
@@ -9,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// Choose the data source before any filesystem scan or quota command can run.
 pub enum Source {
     Local(Scanner),
     Demo(crate::demo::Demo),
@@ -55,7 +51,6 @@ struct Stamp {
     mtime: Option<SystemTime>,
     #[cfg(unix)]
     file_id: (u64, u64),
-    /// agy only: the WAL also carries new rows.
     wal_len: u64,
     wal_mtime: Option<SystemTime>,
     #[cfg(unix)]
@@ -86,15 +81,12 @@ impl Stamp {
 }
 
 struct Entry<T> {
-    /// Last successfully read snapshot. Failed reads must be retried.
     stamp: Option<Stamp>,
     data: T,
 }
 
 type Files<T> = HashMap<PathBuf, Entry<T>>;
 
-/// Bring `map` in line with `found`, then update changed entries in parallel.
-/// Returns whether anything changed.
 fn sync<T: Send>(
     map: &mut Files<T>,
     found: Vec<(PathBuf, Stamp)>,
@@ -150,7 +142,6 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// One pass over all sources. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
         let (c_roots, x_roots, a_roots) = (claude::roots(), codex::roots(), agy::roots());
         let found = [
@@ -175,7 +166,6 @@ impl Scanner {
             |p, st, append, f| f.update(p, st.len, append),
         );
 
-        // A new workspace mapping relabels every agy conversation.
         let ws_stamps: Vec<Option<Stamp>> = agy::workspace_sources()
             .iter()
             .map(|p| {
@@ -233,7 +223,6 @@ impl Scanner {
             stamped(paths),
             |_| None,
             |p, _, _, data| {
-                // An invalid or unreadable snapshot must clear the previous limits.
                 *data = std::fs::read_to_string(p)
                     .ok()
                     .and_then(|text| claude::parse_limits(&text));
@@ -365,13 +354,10 @@ mod tests {
             assert!(refresh_file(&mut s, tool, &p));
             assert_usage(&s, 2, if tool == Tool::Codex { 950 } else { 1850 });
 
-            // A truncate-and-rewrite can grow past the old length between scans.
             rewrite(&p, &(a.clone() + &b + &line(tool, 5, 300)));
             assert!(refresh_file(&mut s, tool, &p));
             assert_usage(&s, 3, if tool == Tool::Codex { 300 } else { 650 });
 
-            // Shrink the physical file while keeping it longer than the offset
-            // of the last complete line.
             std::fs::OpenOptions::new()
                 .append(true)
                 .open(&p)
@@ -456,11 +442,9 @@ mod tests {
         assert!(refresh(&mut scanner));
         assert_eq!(used(&scanner), 64.0);
         assert!(!refresh(&mut scanner));
-        // Same length, different mtime.
         rewrite(&p, &snapshot(42));
         assert!(refresh(&mut scanner));
         assert_eq!(used(&scanner), 42.0);
-        // Size alone changes while the mtime is kept.
         let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
         std::fs::write(&p, snapshot(7)).unwrap();
         std::fs::File::open(&p)
@@ -481,7 +465,6 @@ mod tests {
         assert!(scanner.collect().limits[0].is_none());
     }
 
-    /// Run against the real logs: `cargo test --release -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn rescans_after_the_first_are_cheap() {

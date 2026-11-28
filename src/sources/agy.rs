@@ -1,14 +1,3 @@
-//! Antigravity (agy CLI + IDE): `~/.gemini/antigravity{-cli,-ide,}/conversations/*.db`.
-//!
-//! Each conversation is a SQLite file. `gen_metadata.data` holds one protobuf per
-//! model call; usage lives at field 1 → 17 → 2:
-//!   2 = uncached input, 3 = output (= 9 + 10), 5 = cache read.
-//! Timestamps are not stored there, so each call is dated by the `steps` row it
-//! points at (`last_step_index`), whose metadata field 1 is a protobuf Timestamp.
-//!
-//! agy's files are never touched: a database is opened `immutable` (no locks, no
-//! `-shm`), and when it has an un-checkpointed WAL a private copy is read instead.
-
 use super::pb::{self, Val};
 use super::{TempDir, home};
 use crate::model::{
@@ -58,17 +47,13 @@ impl QuotaState {
     }
 }
 
-/// Read the official allowance without opening a conversation or using a turn.
 pub fn query_quota(timeout: Duration) -> Option<QuotaSnapshot> {
     query_quota_until(timeout, || false)
 }
 
-/// Cancellation lets the live dashboard reap an in-flight command on exit.
 pub fn query_quota_until(timeout: Duration, cancelled: impl Fn() -> bool) -> Option<QuotaSnapshot> {
     let dir = TempDir::new().ok()?;
     let mut command = Command::new("agy");
-    // Every agy run otherwise leaves a new ~11 KB file in its own log/ folder;
-    // at one query a minute that is 1,440 files a day. Log into our temp dir.
     command
         .arg("--log-file")
         .arg(dir.path().join("agy.log"))
@@ -93,7 +78,6 @@ fn run_quota_command_in(
     }
     let deadline = Instant::now() + timeout.min(Duration::from_secs(30));
     let output = dir.path().join("usage.json");
-    // A temporary stdout file avoids a full pipe blocking the child before exit.
     let stdout = std::fs::File::create(&output).ok()?;
     let mut child = command
         .current_dir(dir.path())
@@ -101,7 +85,7 @@ fn run_quota_command_in(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::null())
         .spawn()
-        .ok()?; // Missing agy on PATH is deliberately silent.
+        .ok()?;
     loop {
         if cancelled() || Instant::now() >= deadline {
             let _ = child.kill();
@@ -189,7 +173,6 @@ pub fn parse_quota(text: &str, ts: i64) -> Option<QuotaSnapshot> {
     if let Ok(value) = serde_json::from_str(text) {
         return parse(&value, ts);
     }
-    // Some CLI versions emit JSONL progress before the final command result.
     text.lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .find_map(|value| parse(&value, ts))
@@ -218,8 +201,6 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// IDE directories can contain copies of the same conversation. Keep the most
-/// complete parsed event list; break equal-length ties by path for stable output.
 pub fn merge<'a>(files: impl IntoIterator<Item = (&'a Path, &'a [Event])>) -> Vec<Event> {
     let mut conversations = BTreeMap::new();
     for (path, events) in files {
@@ -235,7 +216,6 @@ pub fn merge<'a>(files: impl IntoIterator<Item = (&'a Path, &'a [Event])>) -> Ve
         .collect()
 }
 
-/// Files that say which workspace each conversation ran in (CLI + IDE).
 pub fn workspace_sources() -> Vec<PathBuf> {
     let g = home().join(".gemini");
     vec![
@@ -246,12 +226,10 @@ pub fn workspace_sources() -> Vec<PathBuf> {
     ]
 }
 
-/// conversation id → project name.
 pub fn workspaces() -> HashMap<String, Arc<str>> {
     let mut map = HashMap::new();
     let src = workspace_sources();
     let Some((history, databases)) = src.split_last() else { return map };
-    // Oldest source first so the summaries databases win.
     if let Ok(text) = std::fs::read_to_string(history) {
         #[derive(Deserialize)]
         struct H {
@@ -286,7 +264,6 @@ pub fn workspaces() -> HashMap<String, Arc<str>> {
     map
 }
 
-/// `file:///Users/a/%20projects/x` → `/Users/a/ projects/x`
 fn uri_path(uri: &str) -> String {
     let raw = uri.strip_prefix("file://").unwrap_or(uri).as_bytes();
     let mut out = Vec::with_capacity(raw.len());
@@ -334,9 +311,6 @@ fn open_immutable(p: &Path) -> rusqlite::Result<Connection> {
     )
 }
 
-/// Run `f` against `p` without writing anything next to it: `immutable` when the WAL
-/// is empty, otherwise against a private copy of the database + WAL so SQLite can
-/// replay the WAL in our own temp directory.
 fn with_db<T>(p: &Path, f: impl Fn(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
     let wal = wal_path(p);
     if std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) == 0 {
@@ -394,7 +368,6 @@ fn read_events(conn: &Connection, p: &Path, workspaces: &HashMap<String, Arc<str
     Ok(out)
 }
 
-/// step idx → unix seconds (from `steps.metadata` field 1 → seconds).
 fn step_times(conn: &Connection) -> rusqlite::Result<BTreeMap<i64, i64>> {
     let mut stmt = conn.prepare("select idx, metadata from steps")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
@@ -488,7 +461,6 @@ mod quota_tests {
         assert_eq!(third.primary.unwrap().used_percent, 75.0);
         assert_eq!(third.secondary.unwrap().used_percent, 0.0);
         assert_eq!(third.secondary.unwrap().resets_at, None);
-        // JSONL progress must not hide the final command payload.
         let compact =
             serde_json::to_string(&serde_json::from_str::<serde_json::Value>(QUOTA).unwrap())
                 .unwrap();
@@ -697,7 +669,6 @@ mod tests {
                 conn.execute("insert into gen_metadata values (?, ?)", rusqlite::params![idx, data.as_slice()]).unwrap();
             }
         }
-        // A distinct conversation in the IDE directory must still be counted.
         std::fs::copy(roots[0].join("same.db"), roots[1].join("unique.db")).unwrap();
         let before: Vec<_> = roots.iter().map(|r| contents(r)).collect();
         let mut parsed: Vec<_> = files(&roots).into_iter().map(|p| {
@@ -733,7 +704,7 @@ mod tests {
         ] {
             let events = merge(files);
             assert_eq!(events.len(), 1);
-            assert_eq!(events[0].usage.total(), 100); // Path ordering keeps the shorter directory first.
+            assert_eq!(events[0].usage.total(), 100);
         }
     }
 }

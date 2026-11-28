@@ -1,5 +1,3 @@
-//! Usage dashboard, with the existing session table available on Tab.
-
 use super::theme::*;
 use super::{App, Sort, View};
 use crate::fmt::{ago, dur, ellipsize, human, human_f, md, nice_ceil};
@@ -241,7 +239,6 @@ fn first_to_run_out(r: &Report) -> Option<String> {
         })
 }
 
-/// Compact three-row glyphs made only of full and half blocks.
 fn block_number(text: &str) -> [String; 3] {
     let mut rows: [String; 3] = Default::default();
     for c in text.chars() {
@@ -321,7 +318,6 @@ fn spark(values: &[u64], color: impl Fn(usize) -> Color) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// Preserve the full hour and its peaks even when there are fewer than 60 cells.
 fn minute_spark(values: &[u64; SPARK_MIN], cells: usize, t: Tool) -> Vec<Span<'static>> {
     let n = cells.min(SPARK_MIN);
     let buckets: Vec<u64> = (0..n)
@@ -386,7 +382,6 @@ fn window_detail(w: Option<WindowStats>, now: i64, width: usize) -> Line<'static
         }
         None => format!("estimate pending · resets {reset}"),
     };
-    // Keep the reset visible on narrow cards, including just-reset windows.
     let text = if text.width() > width && w.remaining_tokens.is_none() {
         format!("resets {reset} · estimate n/a")
     } else {
@@ -497,7 +492,6 @@ fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
         && inner.height >= 5
         && let Some(third_party) = third_party_line(r, width)
     {
-        // Keep the extra allowance on one line; optional reset detail yields first.
         if lines.len() >= inner.height as usize {
             lines.remove(if lines.len() == 7 { 3 } else { lines.len() - 1 });
         }
@@ -557,7 +551,6 @@ fn draw_grid(f: &mut Frame, area: Rect, r: &Report) {
             }
         }
     } else {
-        // Drop the heatmap first, then models, as vertical room runs out.
         let heat_h = if area.height >= 35 { 11 } else { 0 };
         let models_h = if area.height >= 24 { 8 } else { 0 };
         let [daily, composition, heat, models] = Layout::vertical([
@@ -765,7 +758,6 @@ impl Widget for MinuteChart<'_> {
         }
         let rows = usize::from(area.height - 2);
         let plot_w = usize::from(area.width - LABEL - 1).min(SPARK_MIN);
-        // One cell is one minute. Keep now at the right edge, cropping old minutes.
         let plot_x = area.right() - plot_w as u16;
         let axis_x = plot_x - 1;
         let label_x = axis_x - LABEL;
@@ -836,7 +828,6 @@ impl Widget for StackChart<'_> {
         if all.is_empty() {
             return;
         }
-        // Fit every day with a gap when possible; otherwise show the newest days solid.
         let (shown, slot) = if all.len() * 2 <= plot_w {
             (&all[..], (plot_w / all.len()).clamp(2, 8))
         } else {
@@ -892,7 +883,6 @@ impl Widget for StackChart<'_> {
         put(buf, area.x + LABEL, base_y, "└", Some(AXIS), None);
         buf.set_string(plot_x, base_y, "─".repeat(plot_w), Style::new().fg(AXIS));
 
-        // Date labels from the newest backwards, one free cell between labels.
         let label_y = base_y + 1;
         let mut limit = plot_w + 1;
         for i in (0..shown.len()).rev() {
@@ -909,7 +899,6 @@ impl Widget for StackChart<'_> {
     }
 }
 
-/// Cumulative tool heights in eighths of a cell, shared by daily and minute bars.
 fn stack_heights(values: &[u64; 3], rows: usize, top: u64) -> [usize; 3] {
     let scale = (rows * 8) as f64 / top as f64;
     let mut acc = 0u64;
@@ -925,8 +914,6 @@ fn stack_heights(values: &[u64; 3], rows: usize, top: u64) -> [usize; 3] {
     cum
 }
 
-/// One cell of a stacked column: the eighth-block glyph is the lower segment (fg),
-/// the cell background is the segment above it.
 fn stack_cell(buf: &mut Buffer, x: u16, y: u16, cum: &[usize; 3], row: usize) {
     let base = row * 8;
     let seg_at = |pos: usize| (0..3).find(|&k| pos < cum[k]);
@@ -1268,7 +1255,7 @@ mod tests {
     fn narrow_minute_bars_crop_old_minutes_and_keep_small_activity_visible() {
         let mut app = app_with_data(0);
         let r = app.report.as_mut().unwrap();
-        r.tools[0].minutes[29] = 1_000_000; // Just outside the visible 30 minutes.
+        r.tools[0].minutes[29] = 1_000_000;
         r.tools[0].minutes[30] = 1;
         r.tools[1].minutes[59] = 10;
         r.tools[2].minutes[59] = 20;

@@ -1,6 +1,3 @@
-//! A terminal-independent SVG of the rendered cells. Graphs use geometric block
-//! elements and braille dots so their proportions do not depend on a font.
-
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use std::fmt::Write;
@@ -21,8 +18,6 @@ pub(super) fn to_svg(buf: &Buffer) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.2}\" height=\"{height:.2}\" viewBox=\"0 0 {width:.2} {height:.2}\">"
     );
 
-    // Paint all backgrounds first, including the cells occupied by wide glyphs.
-    // Adjacent equal backgrounds share a rectangle, without changing cell edges.
     for y in 0..buf.area.height {
         let mut x = 0;
         while x < buf.area.width {
@@ -93,7 +88,6 @@ fn rect(svg: &mut String, x: f64, y: f64, w: f64, h: f64, colour: u32, opacity: 
     );
 }
 
-// Integer eighth-cell coordinates keep neighbouring edges exact while merging.
 struct BlockRect {
     x: u32,
     y: u32,
@@ -156,7 +150,6 @@ fn block(blocks: &mut Vec<BlockRect>, ch: char, x: u16, y: u16, fg: u32) {
         '▔' => paint(0, 0, 8, 1, 4),
         '▕' => paint(7, 0, 1, 8, 4),
         '\u{2596}'..='\u{259f}' => {
-            // Quadrant bits: upper left, upper right, lower left, lower right.
             let masks = [
                 0b0100, 0b1000, 0b0001, 0b1101, 0b1001, 0b0111, 0b1011, 0b0010, 0b0110, 0b1110,
             ];
@@ -173,8 +166,6 @@ fn block(blocks: &mut Vec<BlockRect>, ch: char, x: u16, y: u16, fg: u32) {
 
 fn braille(svg: &mut String, ch: char, x: f64, y: f64, fg: u32) {
     let bits = ch as u32 - 0x2800;
-    // Unicode numbers dots down the left column (1,2,3), down the right (4,5,6),
-    // then across the last row (7,8), rather than down two four-dot columns.
     for (bit, column, row) in [
         (0, 0, 0),
         (1, 0, 1),
@@ -269,7 +260,7 @@ mod tests {
         buf.set_string(4, 8, "░▒▓", Style::new());
         let svg = to_svg(&buf);
         assert!(svg.contains("viewBox=\"0 0 57.60 40.00\""));
-        assert_eq!(svg.matches("<rect ").count(), 6); // Two row backgrounds + four blocks.
+        assert_eq!(svg.matches("<rect ").count(), 6);
         assert_eq!(svg.matches("<circle ").count(), 2);
         assert_eq!(svg.matches("<text ").count(), 2);
         assert!(svg.contains(
@@ -317,7 +308,7 @@ mod tests {
     #[test]
     fn adjacent_full_partial_and_shaded_blocks_share_horizontal_rectangles() {
         let svg = to_svg(&Buffer::with_lines(["████▄▄▄▄▀▀▀▀▁▁▁▁░░░░"]));
-        assert_eq!(svg.matches("<rect ").count(), 6); // One background + five block runs.
+        assert_eq!(svg.matches("<rect ").count(), 6);
         for geometry in [
             "x=\"0.00\" y=\"0.00\" width=\"38.40\" height=\"20.00\"",
             "x=\"38.40\" y=\"10.00\" width=\"38.40\" height=\"10.00\"",
@@ -340,7 +331,7 @@ mod tests {
         }
         buf[(7, 0)].set_style(Style::new().add_modifier(Modifier::HIDDEN));
         let svg = to_svg(&buf);
-        assert_eq!(svg.matches("<rect ").count(), 5); // Background + four separate runs.
+        assert_eq!(svg.matches("<rect ").count(), 5);
         for geometry in [
             "x=\"0.00\" y=\"0.00\" width=\"19.20\" height=\"20.00\" fill=\"#e76624\"",
             "x=\"19.20\" y=\"0.00\" width=\"19.20\" height=\"20.00\" fill=\"#338ced\"",

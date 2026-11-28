@@ -1,5 +1,3 @@
-//! Synthetic public examples. This module never reads logs or runs commands.
-
 use crate::model::{
     AgyQuotaStatus, Collected, Event, RateSnapshot, RateWindow, SourceInfo, Tool, Usage,
 };
@@ -25,7 +23,6 @@ struct Random(u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
-        // SplitMix64, with an explicit seed rather than process randomness.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut n = self.0;
         n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -78,7 +75,6 @@ fn limits(now: i64, primary: f64, secondary: f64, reset_5h: i64, reset_week: i64
     }
 }
 
-/// The same clock value produces the same complete dataset, including identities.
 pub fn collect(now: i64) -> Collected {
     let today = Local
         .timestamp_opt(now, 0)
@@ -138,7 +134,6 @@ pub fn collect(now: i64) -> Collected {
         let ts = minute - age * 60;
         let mut random = Random(SEED ^ ts as u64);
         for tool in Tool::ALL {
-            // agy's latest event is three minutes old: exactly two live sessions.
             if tool == Tool::Agy && age < 3 {
                 continue;
             }
@@ -185,7 +180,6 @@ pub fn collect(now: i64) -> Collected {
     }
 }
 
-/// A live demo keeps its initial history and adds usage on every refresh.
 pub struct Demo {
     now: i64,
     data: Collected,

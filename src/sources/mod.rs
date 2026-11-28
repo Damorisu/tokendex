@@ -19,7 +19,6 @@ pub fn lossy(bytes: Vec<u8>) -> String {
     }
 }
 
-/// A separate directory for each database snapshot or test fixture.
 pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
@@ -57,7 +56,6 @@ impl Drop for TempDir {
 #[derive(Default)]
 pub struct LineCursor {
     offset: u64,
-    /// Verify the consumed boundary before treating a longer file as an append.
     tail: Vec<u8>,
 }
 
@@ -67,10 +65,6 @@ pub struct NewLines {
     pub reset: bool,
 }
 
-/// Text appended to `p` since the cursor, cut after the last complete line so a
-/// line that is still being written is picked up on the next read.
-/// Stop at the scanned length, even if the writer appends while we are reading.
-/// A changed boundary means the file was rewritten, even if it grew in place.
 pub fn read_new_lines(p: &Path, cursor: &LineCursor, len: u64, append: bool) -> Option<NewLines> {
     const TAIL: usize = 128;
     let mut f = File::open(p).ok()?;

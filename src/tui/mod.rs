@@ -1,6 +1,3 @@
-//! Live dashboard: a background thread rescans the logs, the UI thread
-//! redraws every tick and handles keys.
-
 mod draw;
 mod screenshot;
 mod theme;
@@ -69,9 +66,7 @@ pub struct Opts {
 }
 
 enum Msg {
-    /// New data, and how long the scan took.
     Data(Collected, Duration),
-    /// A scan found nothing new.
     Checked(Duration),
     Quota(Option<QuotaSnapshot>),
 }
@@ -152,8 +147,6 @@ impl App {
     fn rebuild(&mut self) {
         let Some(data) = &self.data else { return };
         let mut r = stats::build(data, self.days, chrono::Local::now().timestamp());
-        // HashMap iteration changes on each rebuild. Break ties by identity so
-        // equal rows do not jump underneath the selection every second.
         r.sessions.sort_by(|a, b| {
             let order = match self.sort {
                 Sort::Recent => b.last.cmp(&a.last),
@@ -197,7 +190,6 @@ impl App {
         true
     }
 
-    /// Rows of the current view, after the tool filter.
     pub fn row_count(&self) -> usize {
         let Some(r) = &self.report else { return 0 };
         let keep = |t: Tool| self.filter.is_none_or(|f| f == t);
@@ -360,7 +352,6 @@ fn spawn_worker(opts: &Opts) -> (Receiver<Msg>, Wake) {
     )
 }
 
-/// Render a single frame as plain text (like `top -b`), for scripts and checks.
 pub fn once(opts: &Opts, width: u16, height: u16) -> String {
     if width == 0 || height == 0 {
         return String::new();
@@ -368,7 +359,6 @@ pub fn once(opts: &Opts, width: u16, height: u16) -> String {
     buffer_text(&snapshot_buffer(opts, width, height))
 }
 
-/// Export the same single frame as `--once`, with its colours and cell geometry.
 pub fn screenshot(opts: &Opts, width: u16, height: u16) -> String {
     screenshot::to_svg(&snapshot_buffer(opts, width, height))
 }
@@ -386,7 +376,6 @@ fn snapshot_buffer(opts: &Opts, width: u16, height: u16) -> ratatui::buffer::Buf
     app.data = Some(data);
     app.changed_at = Some(Instant::now());
     app.rebuild();
-    // TestBackend's error type is Infallible, including for draw().
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| draw::draw(f, &mut app)).unwrap();
     term.backend().buffer().clone()
@@ -433,7 +422,6 @@ fn event_loop(
         while let Ok(msg) = rx.try_recv() {
             fresh |= app.update(msg);
         }
-        // Rebuild on new data, and every second so "ago", rates and windows tick.
         if fresh || built.elapsed() >= Duration::from_secs(1) {
             app.rebuild();
             built = Instant::now();

@@ -1,9 +1,3 @@
-//! Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (+ older `.jsonl.zst`).
-//!
-//! `token_count` events carry a cumulative `total_token_usage` per session; usage per
-//! turn is the delta between consecutive totals, which is immune to repeated events.
-//! The same events carry the real plan limits (5h + weekly) in `rate_limits`.
-
 use super::{LineCursor, home, lossy, read_new_lines};
 use crate::model::{Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name};
 use serde::Deserialize;
@@ -63,7 +57,6 @@ impl Tok {
         }
     }
 
-    /// OpenAI counts cached tokens inside `input_tokens`; split them out.
     fn usage(&self) -> Usage {
         let cr = self.cached_input_tokens.unwrap_or(0);
         let cw = self.cache_write_input_tokens.unwrap_or(0);
@@ -123,15 +116,12 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// One rollout file. Plain files are followed as they grow; `.zst` files are
-/// finished sessions and are decoded once.
 pub struct CodexFile {
     cursor: LineCursor,
     session: Arc<str>,
     project: Option<Arc<str>>,
     model: Arc<str>,
     prev: Option<Tok>,
-    /// (dedupe key, event)
     pub events: Vec<(String, Event)>,
     pub limits: Option<RateSnapshot>,
 }
@@ -250,8 +240,6 @@ impl CodexFile {
     }
 }
 
-/// Merge files: forked sessions copy earlier events, so keep the first copy only.
-/// Files must be visited in path order so the original session wins.
 pub fn merge<'a>(files: impl Iterator<Item = &'a CodexFile>) -> (Vec<Event>, Option<RateSnapshot>) {
     let mut seen = HashSet::new();
     let mut events = Vec::new();
