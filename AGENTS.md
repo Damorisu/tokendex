@@ -50,10 +50,11 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 
 에이전트끼리 화면을 두고 상의할 수 있도록, **화면에 영향을 주는 변경은 항상 스크린샷으로 증거를 남긴다.**
 
-- 만들기: `scripts/shot.sh <label>` → `docs/screenshots/<label>-80x30.png`, `<label>-140x45.png`. tokendex가 자기 화면을 SVG로 그리고(`--screenshot`) PNG로 바꾼다. PNG 변환이 막힌 환경(codex 샌드박스 등)에서는 SVG가 남으니 claude가 변환한다.
+- 실데이터 증거: `scripts/shot.sh <label>` → `.shots/<label>-80x30.{svg,png}`, `.shots/<label>-140x45.{svg,png}`. `.shots/`는 gitignore되며 커밋하지 않는다.
+- README용 공개 이미지: `scripts/shot.sh --demo <label>` → `docs/images/dashboard-140x45.png`, `docs/images/dashboard-80x30.png`, `docs/images/sessions-140x45.png`. 실제 파일·agy 명령을 사용하지 않는 `--demo` 데이터만 허용한다. SVG는 임시 폴더에 만들고 PNG만 저장소에 남긴다. PNG 변환이 막힌 환경(codex 샌드박스 등)에서는 보존된 임시 SVG 경로를 보고하여 claude가 변환한다.
 - 워커의 `.runs/<역할>.out.md`, claude의 보고, 작업 기록에 스크린샷 경로를 적는다. 바꾸기 전과 후를 비교할 때는 label에 `before-`/`after-`를 붙인다.
 - 검토하는 쪽은 숫자·텍스트만 보지 말고 스크린샷을 열어 확인한다(claude는 Read로 PNG를 본다).
-- 스크린샷은 커밋한다. 실데이터(프로젝트·모델 이름, 토큰 수)가 들어가므로 저장소를 공개하기 전에는 지운다.
+- `docs/images/`의 데모 PNG는 커밋한다. 공개 저장소와 README에는 실데이터(프로젝트·모델 이름, 토큰 수)가 들어간 스크린샷을 절대 넣지 않는다.
 
 ## 작업 방식
 
@@ -64,7 +65,18 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 
 ## 작업 기록
 
+### 2026-11-28 공개 레포 게시
+- 사용자 지시: GitHub `Damorisu/tokendex`(공개)에서 작업하고, 가짜 데이터 스크린샷과 다이어그램을 넣은 README를 올린다. Gemini(agy)를 적극적으로 쓴다.
+- 공개 전 정리: 실데이터 스크린샷 커밋 2개를 `main` 히스토리에서 뺐다(`git filter-branch`). 원본은 로컬 `backup/real-screenshots`에만 있고 push하지 않는다. 원격의 첫 커밋은 `--allow-unrelated-histories`로 합쳤다.
+- 분담: codex는 `--demo`(결정적 가짜 데이터)와 `--view`, `shot.sh --demo`를 구현했다. agy는 README를 썼다(Mermaid 3개). codex가 첨부 이미지로 검증했다(개인정보·배치·색·Mermaid 통과, README 사실 수정).
+- 스크린샷: `docs/images/dashboard-140x45.png`, `dashboard-80x30.png`, `sessions-140x45.png`(모두 `--demo`).
+- orch 버그 수정(AI_DOC `bin/orch`, 미커밋): codex의 `-i <FILE>...`가 뒤의 지시문까지 이미지로 먹어 "No prompt provided"로 실패했다. 지시문 앞에 `--`를 넣었다.
+- codex는 이번에도 `.git/index.lock` 권한 때문에 커밋하지 못했다. claude가 커밋하고 push했다.
+- 남은 판단: 패널 제목의 대비가 낮다(codex 지적).
+
 ### 2026-11-28
+- **공개 전 README·데모 검증 (verify)**: `docs/images/dashboard-140x45.png`, `docs/images/dashboard-80x30.png`, `docs/images/sessions-140x45.png`를 직접 열어 데모 프로젝트 5종만 표시되며 잘림·겹침·빈 패널·도구 색 혼동이 없음을 확인했다. 이미지 메타데이터와 README에서도 지정된 실제 프로젝트명·사용자명·홈 경로·이메일은 발견되지 않았다. README의 Rust 최소 버전을 현재 의존성이 요구하는 1.89+로 고치고, `--view`의 초기 live 화면 적용, 압축 로그 재파싱, 스캔 간격·통계 재계산·화면 갱신 주기를 코드에 맞췄다. Mermaid 3개는 육안 문법 검사를 통과했다(실제 GitHub 렌더·원격 설치는 미실행). 릴리스 빌드 경고 0개, 테스트 67개 통과·실데이터 성능 1개 무시, 데모 JSON·양쪽 단발 화면·CLI 예제·경로·diff 검사를 통과했다. README만 고쳐 이미지 재생성은 불필요하며 `src/demo.rs`와 PNG는 유지했다. 남은 판단 사항은 패널 제목·카드 도구명의 낮은 대비(약 1.89:1)이며 수정하지 않았다. 결과는 `.runs/verify.out.md`에 남겼고 커밋·push는 하지 않았다.
+- **공개 README 데모 모드 (demo)**: `--demo`가 스캐너·agy 조회에 진입하지 않고 고정 시드로 21일치 합성 데이터, 지정된 공개용 프로젝트·모델과 한도, live 세션 2개를 만들며 실행 중 사용량을 늘리도록 구현했다. `--view dashboard|sessions`를 추가하고, `shot.sh`의 실데이터 증거는 gitignore된 `.shots/`, 데모 PNG 3종만 `docs/images/`에 저장하도록 분리했다. agy 테스트 프로젝트 이름은 `my-app`으로 바꿨다. 릴리스 빌드 경고 0개·테스트 67개 통과(실데이터 성능 1개 무시), 데모 CLI의 JSON·단발 화면·SVG·agy 미호출 및 스크립트 저장 경로를 확인했다. `scripts/shot.sh --demo readme-check`의 PNG 변환은 샌드박스에서 실패했다. 원본 SVG는 `/var/folders/9n/f6y4b2x976ncw836php31l_r0000gn/T/tokendex-shot-readme-check.ZhriUj/dashboard-140x45.svg`, 같은 폴더의 `dashboard-80x30.svg`, `sessions-140x45.svg`에 보존했다. 세 화면을 임시 PNG로 열어 배치·그래프·한도를 확인했지만 대체 변환기의 일부 기호 손상으로 최종 증거에 쓰지 않는다. 요청한 커밋은 샌드박스가 `.git/index.lock` 생성을 차단하여 미커밋으로 남겼다. 남은 일은 claude의 원본 SVG→PNG 변환·커밋이며 판단이 필요한 구현 사항은 없다. README는 수정하지 않았다.
 - **화면 polish (미커밋, 기준 `4ce8713`)**
   - 큰 숫자 M을 가운데 꼭짓점이 보이는 5칸 글꼴로 수정하고, M·K·B의 모양과 숫자와의 구별을 회귀 테스트로 고정했다.
   - 최근 60분 그래프를 1분=1칸의 도구별 누적 막대로 교체했다. 일별 차트와 1/8 블록·fg/bg 렌더링을 공유하며, 좁은 화면은 최근 분만 표시하고 축도 보이는 범위에 맞춘다.
