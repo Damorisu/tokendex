@@ -84,13 +84,13 @@ fn main() {
     if once {
         let (w, h) = terminal_size::terminal_size()
             .map(|(w, h)| (w.0, h.0))
-            .or_else(|| {
-                let env = |k: &str| std::env::var(k).ok()?.parse::<u16>().ok();
-                Some((env("COLUMNS")?, env("LINES")?))
-            })
             .unwrap_or((120, 40));
+        let env = |k: &str| std::env::var(k).ok()?.parse::<u16>().ok();
+        let w = env("COLUMNS").unwrap_or(w).min(400);
+        let h = env("LINES").unwrap_or(h).min(200);
         let opts = tui::Opts { refresh: Duration::from_secs(refresh), days };
-        print!("{}", tui::once(&opts, w.clamp(40, 400), h.clamp(10, 200)));
+        let frame = tui::once(&opts, w, h);
+        let _ = std::io::stdout().lock().write_all(frame.as_bytes());
         return;
     }
     if !std::io::stdout().is_terminal() {

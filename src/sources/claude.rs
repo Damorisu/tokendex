@@ -4,7 +4,7 @@
 //! sessions copy old lines into a new file, so events are de-duplicated globally by
 //! `message.id + requestId` when the files are merged.
 
-use super::{home, read_new_lines};
+use super::{LineCursor, home, read_new_lines};
 use crate::model::{Event, Tool, Usage, contains, parse_ts, project_name};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// One transcript file, read incrementally as it grows.
 pub struct ClaudeFile {
-    offset: u64,
+    cursor: LineCursor,
     fallback_session: Arc<str>,
     /// (dedupe key, event); an empty key means "never de-duplicate".
     pub events: Vec<(String, Event)>,
@@ -74,17 +74,17 @@ pub struct ClaudeFile {
 impl ClaudeFile {
     pub fn new(p: &Path) -> Self {
         let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        ClaudeFile { offset: 0, fallback_session: Arc::from(stem), events: Vec::new() }
+        ClaudeFile { cursor: LineCursor::default(), fallback_session: Arc::from(stem), events: Vec::new() }
     }
 
-    pub fn update(&mut self, p: &Path, len: u64) {
-        if len < self.offset {
-            *self = ClaudeFile::new(p);
+    pub fn update(&mut self, p: &Path, len: u64, append: bool) -> bool {
+        let Some(read) = read_new_lines(p, &self.cursor, len, append) else { return false };
+        if read.reset {
+            *self = Self::new(p);
         }
-        if let Some((text, offset)) = read_new_lines(p, self.offset) {
-            parse_lines(&text, &self.fallback_session, &mut self.events);
-            self.offset = offset;
-        }
+        parse_lines(&read.text, &self.fallback_session, &mut self.events);
+        self.cursor = read.cursor;
+        true
     }
 }
 

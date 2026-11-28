@@ -109,13 +109,16 @@ impl App {
     fn rebuild(&mut self) {
         let Some(data) = &self.data else { return };
         let mut r = stats::build(data, self.days, chrono::Local::now().timestamp());
-        match self.sort {
-            Sort::Recent => r.sessions.sort_by(|a, b| b.last.cmp(&a.last)),
-            Sort::Tokens => r.sessions.sort_by(|a, b| b.usage.total().cmp(&a.usage.total())),
-            Sort::LastHour => r.sessions.sort_by(|a, b| {
-                b.last_hour().cmp(&a.last_hour()).then_with(|| b.last.cmp(&a.last))
-            }),
-        }
+        // HashMap iteration changes on each rebuild. Break ties by identity so
+        // equal rows do not jump underneath the selection every second.
+        r.sessions.sort_by(|a, b| {
+            let order = match self.sort {
+                Sort::Recent => b.last.cmp(&a.last),
+                Sort::Tokens => b.usage.total().cmp(&a.usage.total()),
+                Sort::LastHour => b.last_hour().cmp(&a.last_hour()).then_with(|| b.last.cmp(&a.last)),
+            };
+            order.then_with(|| a.tool.idx().cmp(&b.tool.idx())).then_with(|| a.session.cmp(&b.session))
+        });
         self.report = Some(r);
         self.clamp_selection();
     }
@@ -242,6 +245,9 @@ fn spawn_worker(refresh: Duration) -> (Receiver<Msg>, Sender<()>) {
 pub fn once(opts: &Opts, width: u16, height: u16) -> String {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    if width == 0 || height == 0 {
+        return String::new();
+    }
     let mut scanner = Scanner::default();
     let t = Instant::now();
     scanner.refresh();
@@ -255,7 +261,10 @@ pub fn once(opts: &Opts, width: u16, height: u16) -> String {
         Err(_) => return String::new(),
     };
     let _ = term.draw(|f| draw::draw(f, &mut app));
-    let buf = term.backend().buffer();
+    buffer_text(term.backend().buffer())
+}
+
+fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
     let mut out = String::new();
     for y in 0..buf.area.height {
         let mut line = String::new();
@@ -315,4 +324,83 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>,
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Event as UsageEvent, Usage};
+
+    fn app_with_ties() -> App {
+        let now = chrono::Local::now().timestamp();
+        let events = Tool::ALL.into_iter().flat_map(|tool| {
+            ["b", "a"].map(|session| UsageEvent {
+                tool,
+                ts: now - 10,
+                model: Arc::from("m"),
+                session: Arc::from(session),
+                project: None,
+                usage: Usage { input: 100, ..Usage::default() },
+            })
+        }).collect();
+        let mut app = App::new(&Opts { refresh: Duration::from_secs(2), days: 14 });
+        app.data = Some(Arc::new(Collected { events, ..Collected::default() }));
+        app.rebuild();
+        app
+    }
+
+    #[test]
+    fn tied_sessions_and_models_keep_their_order_across_rebuilds() {
+        let mut app = app_with_ties();
+        let expected: Vec<_> = Tool::ALL.into_iter().flat_map(|t| [(t, "a"), (t, "b")]).collect();
+        for sort in [Sort::Recent, Sort::Tokens, Sort::LastHour] {
+            app.sort = sort;
+            for _ in 0..4 {
+                app.rebuild();
+                let r = app.report.as_ref().unwrap();
+                assert_eq!(r.sessions.iter().map(|s| (s.tool, &*s.session)).collect::<Vec<_>>(), expected);
+                assert_eq!(r.models.iter().map(|m| m.tool).collect::<Vec<_>>(), Tool::ALL);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_stays_inside_the_filtered_view_and_range() {
+        let mut app = app_with_ties();
+        let mut events = app.data.as_ref().unwrap().events.clone();
+        events.push(UsageEvent {
+            tool: Tool::Claude,
+            ts: chrono::Local::now().timestamp() - 8 * 86400,
+            model: Arc::from("old-model"),
+            session: Arc::from("old-session"),
+            project: None,
+            usage: Usage { input: 1, ..Usage::default() },
+        });
+        app.data = Some(Arc::new(Collected { events, ..Collected::default() }));
+        app.rebuild();
+        let (wake, _) = mpsc::channel();
+        let check = |app: &App| {
+            match app.table.selected() {
+                Some(i) => assert!(i < app.row_count()),
+                None => assert_eq!(app.row_count(), 0),
+            }
+        };
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &wake);
+        assert_eq!(app.table.selected(), Some(6));
+        app.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &wake);
+        assert_eq!(app.row_count(), 6);
+        assert_eq!(app.table.selected(), Some(5));
+        for view in View::ALL {
+            app.set_view(view);
+            for _ in 0..4 {
+                for key in [KeyCode::End, KeyCode::Home, KeyCode::PageDown, KeyCode::PageUp, KeyCode::F(3), KeyCode::F(6), KeyCode::Char('[')] {
+                    app.key(KeyEvent::new(key, KeyModifiers::NONE), &wake);
+                    check(&app);
+                }
+            }
+        }
+        app.data = Some(Arc::new(Collected::default()));
+        app.rebuild();
+        check(&app);
+    }
 }

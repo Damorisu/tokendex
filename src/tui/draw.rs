@@ -260,7 +260,7 @@ fn window_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
         s.push(Span::styled(format!(" {n}m"), dim()));
     }
     lines.push(Line::from(s));
-    lines.push(Line::styled(" % Codex: plan limit · Claude, agy: vs. your busiest 5h", dim()));
+    lines.push(Line::styled(" % Codex: plan limit · Claude/agy: vs. peak 5h", dim()));
     lines
 }
 
@@ -288,7 +288,7 @@ fn total_lines(r: &Report) -> Vec<Line<'static>> {
         let v: f64 = r.tools.iter().map(|t| t.rate[k]).sum();
         s.push(Span::raw(format!("{:>7}", human_f(v))));
     }
-    s.push(Span::styled("  tok/min · 1, 5, 15 min", dim()));
+    s.push(Span::styled("  /min · 1 5 15m", dim()));
     lines.push(Line::from(s));
     lines
 }
@@ -759,5 +759,27 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
         let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Scanning logs"));
+    }
+
+    #[test]
+    fn tiny_frames_and_wide_text_stay_inside_the_terminal() {
+        let mut app = app_with_data(3);
+        for w in [0, 1, 2, 5, 10, 20, 39, 40, 60, 120] {
+            for h in [0, 1, 2, 3, 5, 9, 10, 24] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                for view in View::ALL {
+                    app.set_view(view);
+                    for help in [false, true] {
+                        app.help = help;
+                        term.draw(|f| draw(f, &mut app)).unwrap();
+                        let text = super::super::buffer_text(term.backend().buffer());
+                        assert!(text.lines().all(|line| line.width() <= w as usize));
+                        assert_eq!(text.lines().count(), h as usize);
+                    }
+                }
+                let mut loading = App::new(&Opts { refresh: Duration::from_secs(2), days: 14 });
+                term.draw(|f| draw(f, &mut loading)).unwrap();
+            }
+        }
     }
 }

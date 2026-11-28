@@ -190,7 +190,9 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
         .into_iter()
         .map(|((tool, m), (tokens, s))| ModelRow { tool, model: Arc::from(m), tokens, sessions: s.len() })
         .collect();
-    models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
+    models.sort_by(|a, b| {
+        b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)).then_with(|| a.tool.idx().cmp(&b.tool.idx()))
+    });
 
     Report {
         now,

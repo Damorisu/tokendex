@@ -4,7 +4,7 @@
 //! turn is the delta between consecutive totals, which is immune to repeated events.
 //! The same events carry the real plan limits (5h + weekly) in `rate_limits`.
 
-use super::{home, lossy, read_new_lines};
+use super::{LineCursor, home, lossy, read_new_lines};
 use crate::model::{Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -126,7 +126,7 @@ pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// One rollout file. Plain files are followed as they grow; `.zst` files are
 /// finished sessions and are decoded once.
 pub struct CodexFile {
-    offset: u64,
+    cursor: LineCursor,
     session: Arc<str>,
     project: Option<Arc<str>>,
     model: Arc<str>,
@@ -140,7 +140,7 @@ impl CodexFile {
     pub fn new(p: &Path) -> Self {
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         CodexFile {
-            offset: 0,
+            cursor: LineCursor::default(),
             session: Arc::from(name),
             project: None,
             model: Arc::from("unknown"),
@@ -150,22 +150,21 @@ impl CodexFile {
         }
     }
 
-    pub fn update(&mut self, p: &Path, len: u64) {
+    pub fn update(&mut self, p: &Path, len: u64, append: bool) -> bool {
         if p.extension().is_some_and(|x| x == "zst") {
-            *self = CodexFile::new(p);
             let decoded = std::fs::File::open(p).ok().and_then(|f| zstd::stream::decode_all(f).ok());
-            if let Some(bytes) = decoded {
-                self.parse_lines(&lossy(bytes));
-            }
-            return;
+            let Some(bytes) = decoded else { return false };
+            *self = Self::new(p);
+            self.parse_lines(&lossy(bytes));
+            return true;
         }
-        if len < self.offset {
-            *self = CodexFile::new(p);
+        let Some(read) = read_new_lines(p, &self.cursor, len, append) else { return false };
+        if read.reset {
+            *self = Self::new(p);
         }
-        if let Some((text, offset)) = read_new_lines(p, self.offset) {
-            self.parse_lines(&text);
-            self.offset = offset;
-        }
+        self.parse_lines(&read.text);
+        self.cursor = read.cursor;
+        true
     }
 
     fn parse_lines(&mut self, text: &str) {

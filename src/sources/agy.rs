@@ -9,7 +9,7 @@
 //! agy's files are never touched: a database is opened `immutable` (no locks, no
 //! `-shm`), and when it has an un-checkpointed WAL a private copy is read instead.
 
-use super::home;
+use super::{TempDir, home};
 use super::pb::{self, Val};
 use crate::model::{Event, Tool, Usage, project_name};
 use rusqlite::{Connection, OpenFlags};
@@ -113,8 +113,8 @@ pub fn wal_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub fn parse_db(p: &Path, workspaces: &HashMap<String, Arc<str>>) -> Vec<Event> {
-    with_db(p, |c| read_events(c, p, workspaces)).unwrap_or_default()
+pub fn parse_db(p: &Path, workspaces: &HashMap<String, Arc<str>>) -> Option<Vec<Event>> {
+    with_db(p, |c| read_events(c, p, workspaces)).ok()
 }
 
 fn uri_escape(p: &Path) -> String {
@@ -143,21 +143,15 @@ fn with_db<T>(p: &Path, f: impl Fn(&Connection) -> rusqlite::Result<T>) -> rusql
     if std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) == 0 {
         return f(&open_immutable(p)?);
     }
-    let dir = std::env::temp_dir().join(format!("tokendex-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let copy = dir.join(&name);
+    let io_error = |e: std::io::Error| rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), Some(e.to_string())
+    );
+    let dir = TempDir::new().map_err(io_error)?;
+    let copy = dir.path().join("snapshot.db");
     let copy_wal = wal_path(&copy);
-    let copied = std::fs::copy(p, &copy).and_then(|_| std::fs::copy(&wal, &copy_wal));
-    let result = match copied {
-        Ok(_) => Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .and_then(|c| f(&c)),
-        Err(_) => open_immutable(p).and_then(|c| f(&c)),
-    };
-    for leftover in [copy.clone(), copy_wal, dir.join(format!("{name}-shm"))] {
-        let _ = std::fs::remove_file(leftover);
-    }
-    result
+    std::fs::copy(p, &copy).and_then(|_| std::fs::copy(&wal, &copy_wal)).map_err(io_error)?;
+    let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    f(&conn)
 }
 
 fn read_events(conn: &Connection, p: &Path, workspaces: &HashMap<String, Arc<str>>) -> rusqlite::Result<Vec<Event>> {
@@ -281,5 +275,59 @@ mod tests {
     #[test]
     fn uri_escaping_keeps_paths_with_spaces_openable() {
         assert_eq!(uri_escape(Path::new("/a b/c?.db")), "/a%20b/c%3F.db");
+    }
+
+    fn db_file(conn: &Connection) -> rusqlite::Result<PathBuf> {
+        conn.query_row("select file from pragma_database_list where name = 'main'", [], |r| {
+            r.get::<_, String>(0).map(PathBuf::from)
+        })
+    }
+
+    fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        std::fs::read_dir(dir).unwrap().map(|e| {
+            let p = e.unwrap().path();
+            (p.file_name().unwrap().into(), std::fs::read(&p).unwrap())
+        }).collect()
+    }
+
+    #[test]
+    fn wal_snapshots_with_the_same_name_are_isolated_and_do_not_touch_sources() {
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let paths = [a.path().join("same.db"), b.path().join("same.db")];
+        let writers: Vec<_> = paths.iter().enumerate().map(|(i, p)| {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch("pragma journal_mode=WAL; pragma wal_autocheckpoint=0; create table marker(value integer);").unwrap();
+            c.execute("insert into marker values (?)", [i as i64]).unwrap();
+            c
+        }).collect();
+        let before = [contents(a.path()), contents(b.path())];
+        let copies = with_db(&paths[0], |ca| {
+            with_db(&paths[1], |cb| {
+                let copy_a = db_file(ca)?;
+                let copy_b = db_file(cb)?;
+                assert_ne!(copy_a, copy_b);
+                assert_ne!(copy_a, paths[0]);
+                assert_ne!(copy_b, paths[1]);
+                assert_eq!(ca.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?, 0);
+                assert_eq!(cb.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?, 1);
+                Ok([copy_a, copy_b])
+            })
+        }).unwrap();
+        assert_eq!([contents(a.path()), contents(b.path())], before);
+        for p in copies {
+            assert!(!p.parent().unwrap().exists());
+        }
+        drop(writers);
+    }
+
+    #[test]
+    fn immutable_reads_do_not_create_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("immutable.db");
+        Connection::open(&p).unwrap().execute_batch("create table marker(value integer);").unwrap();
+        let before = contents(dir.path());
+        assert_eq!(with_db(&p, db_file).unwrap(), std::fs::canonicalize(&p).unwrap());
+        assert_eq!(contents(dir.path()), before);
     }
 }
