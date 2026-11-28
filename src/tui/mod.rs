@@ -6,7 +6,7 @@ mod screenshot;
 mod theme;
 
 use crate::model::{Collected, Tool};
-use crate::scan::Scanner;
+use crate::scan::Source;
 use crate::sources::agy::{self, QuotaSnapshot, QuotaState};
 use crate::stats::{self, Report};
 use ratatui::DefaultTerminal;
@@ -64,6 +64,8 @@ pub struct Opts {
     pub refresh: Duration,
     pub days: usize,
     pub agy_quota: bool,
+    pub demo: bool,
+    pub view: View,
 }
 
 enum Msg {
@@ -107,6 +109,7 @@ impl Drop for QuotaWorker {
 pub struct App {
     data: Option<Collected>,
     quota: QuotaState,
+    demo: bool,
     pub report: Option<Report>,
     pub view: View,
     pub sort: Sort,
@@ -125,13 +128,14 @@ impl App {
     pub fn new(opts: &Opts) -> Self {
         App {
             data: None,
+            demo: opts.demo,
             quota: if opts.agy_quota {
                 QuotaState::Pending
             } else {
                 QuotaState::Off
             },
             report: None,
-            view: View::Dashboard,
+            view: opts.view,
             sort: Sort::Recent,
             filter: None,
             days: opts.days,
@@ -172,7 +176,9 @@ impl App {
         self.checked_at = Some(now);
         match msg {
             Msg::Data(mut data, took) => {
-                self.quota.apply(&mut data);
+                if !self.demo {
+                    self.quota.apply(&mut data);
+                }
                 self.data = Some(data);
                 self.scan_time = took;
             }
@@ -319,18 +325,19 @@ fn spawn_quota_worker_with(
     }
 }
 
-fn spawn_worker(refresh: Duration, agy_quota: bool) -> (Receiver<Msg>, Wake) {
+fn spawn_worker(opts: &Opts) -> (Receiver<Msg>, Wake) {
     let (tx, rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let quota = agy_quota.then(|| spawn_quota_worker(tx.clone()));
+    let quota = (opts.agy_quota && !opts.demo).then(|| spawn_quota_worker(tx.clone()));
+    let (refresh, demo) = (opts.refresh, opts.demo);
     std::thread::spawn(move || {
-        let mut scanner = Scanner::default();
+        let mut source = Source::new(demo, chrono::Local::now().timestamp());
         let mut first = true;
         loop {
             let t = Instant::now();
-            let changed = scanner.refresh();
+            let changed = source.refresh(chrono::Local::now().timestamp());
             let msg = if changed || first {
-                Msg::Data(scanner.collect(), t.elapsed())
+                Msg::Data(source.collect(), t.elapsed())
             } else {
                 Msg::Checked(t.elapsed())
             };
@@ -370,18 +377,12 @@ fn snapshot_buffer(opts: &Opts, width: u16, height: u16) -> ratatui::buffer::Buf
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     if width == 0 || height == 0 {
-        return ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(
-            0, 0, width, height,
-        ));
+        return ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, height));
     }
-    let mut scanner = Scanner::default();
     let t = Instant::now();
-    scanner.refresh();
+    let data = Source::once(opts.demo, opts.agy_quota, chrono::Local::now().timestamp());
     let mut app = App::new(opts);
     app.scan_time = t.elapsed();
-    let mut data = scanner.collect();
-    app.quota = QuotaState::once(opts.agy_quota);
-    app.quota.apply(&mut data);
     app.data = Some(data);
     app.changed_at = Some(Instant::now());
     app.rebuild();
@@ -412,7 +413,7 @@ fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
 }
 
 pub fn run(opts: Opts) -> io::Result<()> {
-    let (rx, wake) = spawn_worker(opts.refresh, opts.agy_quota);
+    let (rx, wake) = spawn_worker(&opts);
     let mut app = App::new(&opts);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &rx, &wake);
@@ -452,6 +453,70 @@ fn event_loop(
 mod tests {
     use super::*;
     use crate::model::{Event as UsageEvent, Usage};
+
+    #[test]
+    fn demo_worker_refreshes_without_starting_a_quota_worker_or_overwriting_fake_limits() {
+        let opts = Opts {
+            refresh: Duration::from_millis(10),
+            days: 14,
+            agy_quota: true,
+            demo: true,
+            view: View::Sessions,
+        };
+        let (rx, wake) = spawn_worker(&opts);
+        assert!(wake.quota.is_none());
+        let mut app = App::new(&opts);
+        assert_eq!(app.view, View::Sessions);
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(first, Msg::Data(..)));
+        app.update(first);
+        let data = app.data.as_ref().unwrap();
+        assert_eq!(data.agy_quota_status, crate::model::AgyQuotaStatus::Ready);
+        assert_eq!(data.limits[2].unwrap().primary.unwrap().used_percent, 18.0);
+        wake.rescan();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Msg::Data(..) | Msg::Checked(..)
+        ));
+    }
+
+    #[test]
+    fn demo_snapshots_select_both_views_and_fit_the_supported_widths() {
+        use unicode_width::UnicodeWidthStr;
+        for view in View::ALL {
+            let opts = Opts {
+                refresh: Duration::from_secs(2),
+                days: 14,
+                agy_quota: true,
+                demo: true,
+                view,
+            };
+            for (width, height) in [(60, 20), (80, 30), (120, 40), (140, 45), (220, 60)] {
+                let text = once(&opts, width, height);
+                assert_eq!(text.lines().count(), height as usize);
+                assert!(text.lines().all(|line| line.width() <= width as usize));
+                assert!(!text.contains("▲ low"));
+                if width == 140 {
+                    assert_eq!(text.contains("PROJECT"), view == View::Sessions);
+                    if view == View::Dashboard {
+                        assert!(text.contains("2 live sessions"));
+                        assert!(text.contains("● live"));
+                    } else {
+                        assert!(text.contains("webapp"));
+                        assert!(text.contains("api-server"));
+                    }
+                    let svg = screenshot(&opts, width, height);
+                    assert!(svg.contains("<svg"));
+                    let text: String = svg
+                        .lines()
+                        .filter(|line| line.starts_with("<text "))
+                        .filter_map(|line| line.split_once('>')?.1.strip_suffix("</text>"))
+                        .collect();
+                    assert_eq!(text.contains("PROJECT"), view == View::Sessions);
+                }
+            }
+        }
+    }
 
     #[test]
     fn quota_worker_polls_immediately_on_schedule_and_on_rescan_without_running_agy() {
@@ -510,6 +575,8 @@ mod tests {
                 refresh: Duration::from_secs(2),
                 days: 14,
                 agy_quota: true,
+                demo: false,
+                view: View::Dashboard,
             });
             if !before_scan {
                 app.update(Msg::Data(Collected::default(), Duration::ZERO));
@@ -561,6 +628,8 @@ mod tests {
             refresh: Duration::from_secs(2),
             days: 14,
             agy_quota: false,
+            demo: false,
+            view: View::Dashboard,
         });
         app.data = Some(Collected {
             events,

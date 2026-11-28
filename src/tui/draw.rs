@@ -1161,6 +1161,8 @@ mod tests {
             refresh: Duration::from_secs(2),
             days: 14,
             agy_quota: true,
+            demo: false,
+            view: View::Dashboard,
         });
         app.data = Some(Collected {
             events,
@@ -1415,6 +1417,8 @@ mod tests {
                     refresh: Duration::from_secs(2),
                     days: 14,
                     agy_quota: true,
+                    demo: false,
+                    view: View::Dashboard,
                 });
                 render(&mut loading, w, h);
             }
@@ -1526,6 +1530,8 @@ mod tests {
             refresh: Duration::from_secs(2),
             days: 14,
             agy_quota: true,
+            demo: false,
+            view: View::Dashboard,
         });
         assert!(render(&mut app, 80, 24).contains("Scanning logs"));
     }

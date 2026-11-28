@@ -34,7 +34,7 @@ impl Tool {
 }
 
 /// Token counts, normalised so the four fields never overlap.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     /// Uncached input tokens.
     pub input: u64,
@@ -63,7 +63,7 @@ impl Usage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub tool: Tool,
     /// Unix seconds.
@@ -75,7 +75,7 @@ pub struct Event {
     pub usage: Usage,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateWindow {
     pub used_percent: f64,
     pub window_minutes: u64,
@@ -83,7 +83,7 @@ pub struct RateWindow {
 }
 
 /// A tool's officially reported plan limits and their observation time.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateSnapshot {
     pub ts: i64,
     pub primary: Option<RateWindow>,
@@ -111,13 +111,13 @@ impl AgyQuotaStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceInfo {
     pub found: bool,
     pub files: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collected {
     pub events: Vec<Event>,
     /// Tool order: Claude, Codex, agy.

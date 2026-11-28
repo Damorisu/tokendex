@@ -1,3 +1,4 @@
+mod demo;
 mod fmt;
 mod model;
 mod scan;
@@ -18,9 +19,11 @@ OPTIONS
   -r, --refresh <S>   rescan interval in seconds (1–60, default 2)
   -d, --days <N>      initial range: 7, 14, 30, 60 or 90 (default 14)
       --json          print one snapshot as JSON and exit
+      --demo          use synthetic data only (no logs or agy commands)
       --once          print one frame as plain text and exit (like top -b)
       --screenshot <FILE.svg>  save one frame as SVG and exit
       --size <WxH>    frame size for --once/--screenshot (default 120x40)
+      --view <VIEW>   dashboard or sessions (default dashboard)
       --no-agy-quota  disable agy /usage (also TOKENDEX_NO_AGY_QUOTA=1)
   -h, --help          show this help
   -V, --version       show version
@@ -65,7 +68,9 @@ fn main() {
     let mut refresh = 2u64;
     let mut days = 14usize;
     let mut json = false;
+    let mut demo = false;
     let mut once = false;
+    let mut view = tui::View::Dashboard;
     let mut screenshot = None;
     let mut size = None;
     let mut agy_quota = std::env::var_os("TOKENDEX_NO_AGY_QUOTA").is_none_or(|v| v != "1");
@@ -82,7 +87,15 @@ fn main() {
                 return;
             }
             "--json" => json = true,
+            "--demo" => demo = true,
             "--once" => once = true,
+            "--view" => {
+                view = match args.next().as_deref() {
+                    Some("dashboard") => tui::View::Dashboard,
+                    Some("sessions") => tui::View::Sessions,
+                    _ => die("--view must be dashboard or sessions"),
+                };
+            }
             "--screenshot" => {
                 screenshot = Some(
                     args.next()
@@ -123,11 +136,14 @@ fn main() {
         die("--size needs --once or --screenshot");
     }
     if json {
-        let mut scanner = scan::Scanner::default();
-        scanner.refresh();
-        let mut data = scanner.collect();
-        sources::agy::QuotaState::once(agy_quota).apply(&mut data);
-        let report = stats::build(&data, days, chrono::Local::now().timestamp());
+        let now = chrono::Local::now().timestamp();
+        let data = scan::Source::once(demo, agy_quota, now);
+        let now = if demo {
+            now
+        } else {
+            chrono::Local::now().timestamp()
+        };
+        let report = stats::build(&data, days, now);
         let text = serde_json::to_string_pretty(&stats::to_json(&report)).unwrap_or_default();
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
@@ -138,6 +154,8 @@ fn main() {
             refresh: Duration::from_secs(refresh),
             days,
             agy_quota,
+            demo,
+            view,
         };
         if let Some(path) = screenshot {
             let svg = tui::screenshot(&opts, w, h);
@@ -156,6 +174,8 @@ fn main() {
         refresh: Duration::from_secs(refresh),
         days,
         agy_quota,
+        demo,
+        view,
     }) {
         die(&e.to_string());
     }

@@ -9,6 +9,46 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Choose the data source before any filesystem scan or quota command can run.
+pub enum Source {
+    Local(Scanner),
+    Demo(crate::demo::Demo),
+}
+
+impl Source {
+    pub fn new(demo: bool, now: i64) -> Self {
+        if demo {
+            Self::Demo(crate::demo::Demo::new(now))
+        } else {
+            Self::Local(Scanner::default())
+        }
+    }
+
+    pub fn refresh(&mut self, now: i64) -> bool {
+        match self {
+            Self::Local(scanner) => scanner.refresh(),
+            Self::Demo(demo) => demo.refresh(now),
+        }
+    }
+
+    pub fn collect(&self) -> Collected {
+        match self {
+            Self::Local(scanner) => scanner.collect(),
+            Self::Demo(demo) => demo.collect(),
+        }
+    }
+
+    pub fn once(demo: bool, agy_quota: bool, now: i64) -> Collected {
+        let mut source = Self::new(demo, now);
+        source.refresh(now);
+        let mut data = source.collect();
+        if !demo {
+            agy::QuotaState::once(agy_quota).apply(&mut data);
+        }
+        data
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct Stamp {
     len: u64,
@@ -210,7 +250,9 @@ impl Scanner {
         let (codex_events, codex_limits) = codex::merge(codex_files.into_iter().map(|(_, f)| f));
         events.extend(codex_events);
         events.extend(agy::merge(
-            self.agy.iter().map(|(p, e)| (p.as_path(), e.data.as_slice())),
+            self.agy
+                .iter()
+                .map(|(p, e)| (p.as_path(), e.data.as_slice())),
         ));
         let info = |i: usize, n: usize| SourceInfo {
             found: self.found[i],

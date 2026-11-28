@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn workspace_uris_decode_to_project_names() {
-        assert_eq!(uri_path("file:///Users/a/%20projects/AI_DOC"), "/Users/a/ projects/AI_DOC");
+        assert_eq!(uri_path("file:///Users/a/%20projects/my-app"), "/Users/a/ projects/my-app");
         assert_eq!(uri_path("file:///x/100%"), "/x/100%");
     }
 
