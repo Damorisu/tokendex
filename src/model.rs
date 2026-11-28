@@ -1,0 +1,107 @@
+//! Shared data model: every source is normalised into `Event`s.
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tool {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Agy];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Claude => "Claude",
+            Tool::Codex => "Codex",
+            Tool::Agy => "agy",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Tool::Claude => "claude",
+            Tool::Codex => "codex",
+            Tool::Agy => "agy",
+        }
+    }
+
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// Token counts, normalised so the four fields never overlap.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    /// Uncached input tokens.
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+
+    pub fn cache(&self) -> u64 {
+        self.cache_read + self.cache_write
+    }
+
+    pub fn add(&mut self, o: &Usage) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub tool: Tool,
+    /// Unix seconds.
+    pub ts: i64,
+    pub model: String,
+    pub session: String,
+    pub usage: Usage,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RateWindow {
+    pub used_percent: f64,
+    pub window_minutes: u64,
+    pub resets_at: Option<i64>,
+}
+
+/// Codex writes its real plan limits into every `token_count` event.
+#[derive(Clone, Copy, Debug)]
+pub struct RateSnapshot {
+    pub ts: i64,
+    pub primary: Option<RateWindow>,
+    pub secondary: Option<RateWindow>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceInfo {
+    pub found: bool,
+    pub files: usize,
+}
+
+pub struct Collected {
+    pub events: Vec<Event>,
+    pub codex_limits: Option<RateSnapshot>,
+    pub sources: [SourceInfo; 3],
+}
+
+pub fn parse_ts(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+/// Byte-substring search, used to skip JSON lines before parsing them.
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
