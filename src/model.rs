@@ -43,18 +43,21 @@ pub struct Usage {
 
 impl Usage {
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_write
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
     }
 
     pub fn cache(&self) -> u64 {
-        self.cache_read + self.cache_write
+        self.cache_read.saturating_add(self.cache_write)
     }
 
     pub fn add(&mut self, o: &Usage) {
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_write += o.cache_write;
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
     }
 }
 
@@ -104,4 +107,18 @@ pub fn parse_ts(s: &str) -> Option<i64> {
 /// Byte-substring search, used to skip JSON lines before parsing them.
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_saturates_instead_of_wrapping() {
+        let mut usage = Usage { input: u64::MAX, output: 1, cache_read: u64::MAX, cache_write: 1 };
+        assert_eq!(usage.total(), u64::MAX);
+        assert_eq!(usage.cache(), u64::MAX);
+        usage.add(&Usage { input: 1, output: u64::MAX, cache_read: 1, cache_write: u64::MAX });
+        assert_eq!([usage.input, usage.output, usage.cache_read, usage.cache_write], [u64::MAX; 4]);
+    }
 }

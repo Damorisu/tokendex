@@ -48,7 +48,7 @@ struct Tok {
 impl Tok {
     fn total(&self) -> u64 {
         self.total_tokens
-            .unwrap_or(self.input_tokens.unwrap_or(0) + self.output_tokens.unwrap_or(0))
+            .unwrap_or_else(|| self.input_tokens.unwrap_or(0).saturating_add(self.output_tokens.unwrap_or(0)))
     }
 
     fn minus(&self, p: &Tok) -> Tok {
@@ -67,7 +67,7 @@ impl Tok {
         let cr = self.cached_input_tokens.unwrap_or(0);
         let cw = self.cache_write_input_tokens.unwrap_or(0);
         Usage {
-            input: self.input_tokens.unwrap_or(0).saturating_sub(cr + cw),
+            input: self.input_tokens.unwrap_or(0).saturating_sub(cr).saturating_sub(cw),
             output: self.output_tokens.unwrap_or(0),
             cache_read: cr,
             cache_write: cw,
@@ -95,7 +95,7 @@ impl Win {
         Some(RateWindow {
             used_percent: self.used_percent?,
             window_minutes: self.window_minutes.unwrap_or(0),
-            resets_at: self.resets_at.or(self.resets_in_seconds.map(|s| ts + s)),
+            resets_at: self.resets_at.or_else(|| self.resets_in_seconds.and_then(|s| ts.checked_add(s))),
         })
     }
 }
@@ -227,4 +227,31 @@ fn parse_file(p: &Path) -> FileOut {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_deltas_keep_cached_tokens_separate() {
+        let prev = Tok { input_tokens: Some(100), cached_input_tokens: Some(20), output_tokens: Some(10), total_tokens: Some(110), ..Tok::default() };
+        let cur = Tok { input_tokens: Some(160), cached_input_tokens: Some(50), output_tokens: Some(25), total_tokens: Some(185), ..Tok::default() };
+        let delta = cur.minus(&prev);
+        let usage = delta.usage();
+        assert_eq!([usage.input, usage.output, usage.cache_read], [30, 15, 30]);
+        assert_eq!(usage.total(), 75);
+        assert_eq!(cur.minus(&cur).usage().total(), 0);
+    }
+
+    #[test]
+    fn large_counts_and_reset_intervals_do_not_overflow() {
+        let tok = Tok { input_tokens: Some(u64::MAX), output_tokens: Some(1), cached_input_tokens: Some(u64::MAX), cache_write_input_tokens: Some(u64::MAX), ..Tok::default() };
+        assert_eq!(tok.total(), u64::MAX);
+        assert_eq!(tok.usage().input, 0);
+        let mut window = Win { used_percent: Some(5.0), window_minutes: None, resets_at: Some(42), resets_in_seconds: Some(i64::MAX) };
+        assert_eq!(window.to_window(1).unwrap().resets_at, Some(42));
+        window.resets_at = None;
+        assert_eq!(window.to_window(1).unwrap().resets_at, None);
+    }
 }

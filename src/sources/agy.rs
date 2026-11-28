@@ -148,3 +148,15 @@ fn parse_gen(data: &[u8]) -> Option<Gen> {
     }
     found.then_some(g)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_stays_at_fields_1_17_2() {
+        let data = [0x0a, 11, 0x8a, 1, 8, 0x12, 6, 0x10, 7, 0x18, 11, 0x28, 13];
+        let usage = parse_gen(&data).unwrap().usage;
+        assert_eq!([usage.input, usage.output, usage.cache_read, usage.cache_write], [7, 11, 13, 0]);
+    }
+}

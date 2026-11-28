@@ -71,15 +71,18 @@ pub fn build(c: &Collected, days: usize) -> Report {
         }
         if age < 7 {
             s.week.add(&e.usage);
-            heat[6 - age as usize].1[dt.hour() as usize] += total;
+            let hour = &mut heat[6 - age as usize].1[dt.hour() as usize];
+            *hour = hour.saturating_add(total);
         }
         if age < 30 {
             s.month.add(&e.usage);
-            *models.entry((e.tool, e.model.as_str())).or_default() += total;
+            let model = models.entry((e.tool, e.model.as_str())).or_default();
+            *model = model.saturating_add(total);
             sessions[t].insert(e.session.as_str());
         }
         if (age as usize) < days {
-            daily[days - 1 - age as usize].1[t] += total;
+            let day = &mut daily[days - 1 - age as usize].1[t];
+            *day = day.saturating_add(total);
         }
     }
 
@@ -112,8 +115,11 @@ fn block(events: &mut [(i64, u64)], now: i64) -> Block {
     let mut cur: Option<(i64, u64)> = None;
     let mut peak = 0;
     for &(ts, tok) in events.iter() {
+        if ts > now {
+            break;
+        }
         match &mut cur {
-            Some((start, sum)) if ts < *start + BLOCK_SECS => *sum += tok,
+            Some((start, sum)) if ts < *start + BLOCK_SECS => *sum = sum.saturating_add(tok),
             _ => {
                 if let Some((_, sum)) = cur {
                     peak = peak.max(sum);
@@ -165,4 +171,28 @@ pub fn to_json(r: &Report) -> serde_json::Value {
         "models_30_days": r.models.iter().map(|(t, m, v)| json!({
             "tool": t.key(), "model": m, "tokens": v })).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_events_do_not_replace_the_current_block() {
+        let now = 10 * BLOCK_SECS;
+        let mut events = [(now + BLOCK_SECS, 999), (now - 1, 42)];
+        let b = block(&mut events, now);
+        assert!(b.active);
+        assert_eq!(b.tokens, 42);
+        assert_eq!(b.peak, 42);
+        assert!(!block(&mut [(now + 3600, 999)], now).active);
+    }
+
+    #[test]
+    fn block_end_is_exclusive_and_sums_saturate() {
+        let start = 10 * BLOCK_SECS;
+        assert!(!block(&mut [(start, 42)], start + BLOCK_SECS).active);
+        let b = block(&mut [(start, u64::MAX), (start + 1, 1)], start + 2);
+        assert_eq!(b.tokens, u64::MAX);
+    }
 }
