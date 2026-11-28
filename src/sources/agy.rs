@@ -9,15 +9,191 @@
 //! agy's files are never touched: a database is opened `immutable` (no locks, no
 //! `-shm`), and when it has an un-checkpointed WAL a private copy is read instead.
 
-use super::{TempDir, home};
 use super::pb::{self, Val};
-use crate::model::{Event, Tool, Usage, project_name};
+use super::{TempDir, home};
+use crate::model::{
+    AgyQuotaStatus, Collected, Event, RateSnapshot, RateWindow, Tool, Usage, parse_ts, project_name,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaSnapshot {
+    pub gemini: RateSnapshot,
+    pub third_party: Option<RateSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum QuotaState {
+    Pending,
+    Off,
+    Finished(Option<QuotaSnapshot>),
+}
+
+impl QuotaState {
+    pub fn once(enabled: bool) -> Self {
+        if enabled {
+            Self::Finished(query_quota(Duration::from_secs(20)))
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn apply(self, data: &mut Collected) {
+        let (snapshot, status) = match self {
+            Self::Pending => (None, AgyQuotaStatus::Pending),
+            Self::Off => (None, AgyQuotaStatus::Off),
+            Self::Finished(Some(snapshot)) => (Some(snapshot), AgyQuotaStatus::Ready),
+            Self::Finished(None) => (None, AgyQuotaStatus::Failed),
+        };
+        data.limits[Tool::Agy.idx()] = snapshot.map(|s| s.gemini);
+        data.agy_third_party_limits = snapshot.and_then(|s| s.third_party);
+        data.agy_quota_status = status;
+    }
+}
+
+/// Read the official allowance without opening a conversation or using a turn.
+pub fn query_quota(timeout: Duration) -> Option<QuotaSnapshot> {
+    query_quota_until(timeout, || false)
+}
+
+/// Cancellation lets the live dashboard reap an in-flight command on exit.
+pub fn query_quota_until(timeout: Duration, cancelled: impl Fn() -> bool) -> Option<QuotaSnapshot> {
+    let dir = TempDir::new().ok()?;
+    let mut command = Command::new("agy");
+    // Every agy run otherwise leaves a new ~11 KB file in its own log/ folder;
+    // at one query a minute that is 1,440 files a day. Log into our temp dir.
+    command
+        .arg("--log-file")
+        .arg(dir.path().join("agy.log"))
+        .args(["-p", "/usage", "--output-format", "json"]);
+    run_quota_command_in(command, &dir, timeout, cancelled)
+}
+
+#[cfg(test)]
+fn run_quota_command(command: Command, timeout: Duration, cancelled: impl Fn() -> bool) -> Option<QuotaSnapshot> {
+    let dir = TempDir::new().ok()?;
+    run_quota_command_in(command, &dir, timeout, cancelled)
+}
+
+fn run_quota_command_in(
+    mut command: Command,
+    dir: &TempDir,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<QuotaSnapshot> {
+    if cancelled() {
+        return None;
+    }
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let output = dir.path().join("usage.json");
+    // A temporary stdout file avoids a full pipe blocking the child before exit.
+    let stdout = std::fs::File::create(&output).ok()?;
+    let mut child = command
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?; // Missing agy on PATH is deliberately silent.
+    loop {
+        if cancelled() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    std::fs::File::open(output)
+        .ok()?
+        .take(1_048_577)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 1_048_576 {
+        return None;
+    }
+    parse_quota(&text, chrono::Local::now().timestamp())
+}
+
+pub fn parse_quota(text: &str, ts: i64) -> Option<QuotaSnapshot> {
+    fn parse(value: &serde_json::Value, ts: i64) -> Option<QuotaSnapshot> {
+        let groups = value
+            .get("command")?
+            .get("data")?
+            .get("groups")?
+            .as_array()?;
+        let mut windows = [None; 4];
+        for bucket in groups
+            .iter()
+            .filter_map(|g| g.get("buckets")?.as_array())
+            .flatten()
+        {
+            let (idx, window_minutes) = match bucket.get("id").and_then(|v| v.as_str()) {
+                Some("gemini-5h") => (0, 300),
+                Some("gemini-weekly") => (1, 10080),
+                Some("3p-5h") => (2, 300),
+                Some("3p-weekly") => (3, 10080),
+                _ => continue,
+            };
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
+                continue;
+            }
+            windows[idx] = Some(RateWindow {
+                used_percent: (1.0 - remaining) * 100.0,
+                window_minutes,
+                resets_at: bucket
+                    .get("reset_time")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_ts)
+                    .filter(|&t| t != 0),
+            });
+        }
+        if windows[..2].iter().all(Option::is_none) {
+            return None;
+        }
+        Some(QuotaSnapshot {
+            gemini: RateSnapshot {
+                ts,
+                primary: windows[0],
+                secondary: windows[1],
+            },
+            third_party: windows[2..]
+                .iter()
+                .any(Option::is_some)
+                .then_some(RateSnapshot {
+                    ts,
+                    primary: windows[2],
+                    secondary: windows[3],
+                }),
+        })
+    }
+    if let Ok(value) = serde_json::from_str(text) {
+        return parse(&value, ts);
+    }
+    // Some CLI versions emit JSONL progress before the final command result.
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find_map(|value| parse(&value, ts))
+}
 
 pub fn roots() -> Vec<PathBuf> {
     let g = home().join(".gemini");
@@ -253,6 +429,157 @@ fn parse_gen(data: &[u8]) -> Option<Gen> {
         }
     }
     found.then_some(g)
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    const QUOTA: &str = r#"{
+        "num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0},
+        "command": {"data": {"groups": [
+            {"buckets": [
+                {"id": "gemini-5h", "name": "Gemini", "window": 300, "remaining_fraction": 0.75, "reset_time": "2026-11-29T01:00:00+09:00"},
+                {"id": "gemini-weekly", "name": "Gemini", "window": 10080, "remaining_fraction": 0.5, "reset_time": "1970-01-01T00:00:00Z"}
+            ]},
+            {"buckets": [
+                {"id": "3p-5h", "name": "Claude/GPT", "window": 300, "remaining_fraction": 0.25, "reset_time": "2026-11-29T01:00:00+09:00"},
+                {"id": "3p-weekly", "name": "Claude/GPT", "window": 10080, "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+            ]}
+        ]}}
+    }"#;
+
+    #[test]
+    fn quota_buckets_map_to_separate_fixed_windows_and_epoch_means_unknown() {
+        let quota = parse_quota(QUOTA, 123).unwrap();
+        let primary = quota.gemini.primary.unwrap();
+        let secondary = quota.gemini.secondary.unwrap();
+        assert_eq!(quota.gemini.ts, 123);
+        assert_eq!(primary.used_percent, 25.0);
+        assert_eq!(primary.window_minutes, 300);
+        assert_eq!(primary.resets_at, parse_ts("2026-11-28T16:00:00Z"));
+        assert_eq!(secondary.used_percent, 50.0);
+        assert_eq!(secondary.window_minutes, 10080);
+        assert_eq!(secondary.resets_at, None);
+        let third = quota.third_party.unwrap();
+        assert_eq!(third.primary.unwrap().used_percent, 75.0);
+        assert_eq!(third.secondary.unwrap().used_percent, 0.0);
+        assert_eq!(third.secondary.unwrap().resets_at, None);
+        // JSONL progress must not hide the final command payload.
+        let compact =
+            serde_json::to_string(&serde_json::from_str::<serde_json::Value>(QUOTA).unwrap())
+                .unwrap();
+        assert!(parse_quota(&format!("{{\"type\":\"progress\"}}\n{compact}\n"), 123).is_some());
+    }
+
+    #[test]
+    fn quota_rejects_missing_or_invalid_gemini_buckets_and_keeps_partial_windows() {
+        for text in [
+            "",
+            "not json",
+            "{}",
+            r#"{"command":{"data":{"groups":[]}}}"#,
+        ] {
+            assert!(parse_quota(text, 0).is_none());
+        }
+        let mut value: serde_json::Value = serde_json::from_str(QUOTA).unwrap();
+        let buckets = value["command"]["data"]["groups"][0]["buckets"]
+            .as_array_mut()
+            .unwrap();
+        buckets[0]["remaining_fraction"] = serde_json::json!(0);
+        buckets[1]["remaining_fraction"] = serde_json::json!(1.1);
+        buckets.insert(0, serde_json::json!({"name": "unrelated"}));
+        let quota = parse_quota(&value.to_string(), 123).unwrap();
+        assert_eq!(quota.gemini.primary.unwrap().used_percent, 100.0);
+        assert!(quota.gemini.secondary.is_none());
+        value["command"]["data"]["groups"][0]["buckets"][1]["remaining_fraction"] =
+            serde_json::json!(-0.1);
+        assert!(parse_quota(&value.to_string(), 123).is_none());
+    }
+
+    #[test]
+    fn quota_off_and_failure_clear_previous_values_without_touching_other_tools() {
+        let snapshot = parse_quota(QUOTA, 123).unwrap();
+        let mut data = Collected::default();
+        data.limits[0] = Some(snapshot.gemini);
+        for (state, expected) in [
+            (QuotaState::Off, AgyQuotaStatus::Off),
+            (QuotaState::Finished(None), AgyQuotaStatus::Failed),
+        ] {
+            QuotaState::Finished(Some(snapshot)).apply(&mut data);
+            assert!(data.limits[2].is_some());
+            assert!(data.agy_third_party_limits.is_some());
+            state.apply(&mut data);
+            assert!(data.limits[0].is_some());
+            assert!(data.limits[2].is_none());
+            assert!(data.agy_third_party_limits.is_none());
+            assert_eq!(data.agy_quota_status, expected);
+        }
+        assert!(matches!(QuotaState::once(false), QuotaState::Off));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quota_command_runs_in_temp_with_null_stdin_and_handles_missing_or_failed_commands() {
+        let mut command = Command::new("/bin/sh");
+        command.env("TOKENDEX_TEST_USAGE", QUOTA).args([
+            "-c",
+            r#"
+            case "$PWD" in */tokendex-*) ;; *) exit 2;; esac
+            if read -r line; then exit 3; fi
+            printf '%s' "$TOKENDEX_TEST_USAGE"
+        "#,
+        ]);
+        assert!(run_quota_command(command, Duration::from_secs(2), || false).is_some());
+        assert!(
+            run_quota_command(
+                Command::new("/tokendex-missing-agy"),
+                Duration::from_secs(2),
+                || false
+            )
+            .is_none()
+        );
+        let mut failed = Command::new("/bin/sh");
+        failed
+            .env("TOKENDEX_TEST_USAGE", QUOTA)
+            .args(["-c", "printf '%s' \"$TOKENDEX_TEST_USAGE\"; exit 1"]);
+        assert!(run_quota_command(failed, Duration::from_secs(2), || false).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quota_timeout_and_cancellation_kill_and_reap_the_process() {
+        for cancel in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let pid_path = dir.path().join("pid");
+            let mut command = Command::new("/bin/sh");
+            command.env("TOKENDEX_TEST_PID", &pid_path).args([
+                "-c",
+                "printf '%s' $$ > \"$TOKENDEX_TEST_PID\"; exec /bin/sleep 30",
+            ]);
+            let start = Instant::now();
+            let timeout = if cancel {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(200)
+            };
+            assert!(
+                run_quota_command(command, timeout, || cancel
+                    && start.elapsed() >= Duration::from_millis(200))
+                .is_none()
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let pid = std::fs::read_to_string(pid_path).unwrap();
+            assert!(
+                !Command::new("/bin/kill")
+                    .args(["-0", &pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

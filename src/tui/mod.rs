@@ -6,12 +6,14 @@ mod theme;
 
 use crate::model::{Collected, Tool};
 use crate::scan::Scanner;
+use crate::sources::agy::{self, QuotaSnapshot, QuotaState};
 use crate::stats::{self, Report};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -60,17 +62,50 @@ impl Sort {
 pub struct Opts {
     pub refresh: Duration,
     pub days: usize,
+    pub agy_quota: bool,
 }
 
 enum Msg {
     /// New data, and how long the scan took.
-    Data(Arc<Collected>, Duration),
+    Data(Collected, Duration),
     /// A scan found nothing new.
     Checked(Duration),
+    Quota(Option<QuotaSnapshot>),
+}
+
+struct Wake {
+    scan: Sender<()>,
+    quota: Option<QuotaWorker>,
+}
+
+impl Wake {
+    fn rescan(&self) {
+        let _ = self.scan.send(());
+        if let Some(quota) = &self.quota {
+            let _ = quota.wake.send(());
+        }
+    }
+}
+
+struct QuotaWorker {
+    wake: Sender<()>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for QuotaWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub struct App {
-    data: Option<Arc<Collected>>,
+    data: Option<Collected>,
+    quota: QuotaState,
     pub report: Option<Report>,
     pub view: View,
     pub sort: Sort,
@@ -89,6 +124,11 @@ impl App {
     pub fn new(opts: &Opts) -> Self {
         App {
             data: None,
+            quota: if opts.agy_quota {
+                QuotaState::Pending
+            } else {
+                QuotaState::Off
+            },
             report: None,
             view: View::Dashboard,
             sort: Sort::Recent,
@@ -126,6 +166,30 @@ impl App {
         self.clamp_selection();
     }
 
+    fn update(&mut self, msg: Msg) -> bool {
+        let now = Instant::now();
+        self.checked_at = Some(now);
+        match msg {
+            Msg::Data(mut data, took) => {
+                self.quota.apply(&mut data);
+                self.data = Some(data);
+                self.scan_time = took;
+            }
+            Msg::Checked(took) => {
+                self.scan_time = took;
+                return false;
+            }
+            Msg::Quota(result) => {
+                self.quota = QuotaState::Finished(result);
+                if let Some(data) = &mut self.data {
+                    self.quota.apply(data);
+                }
+            }
+        }
+        self.changed_at = Some(now);
+        true
+    }
+
     /// Rows of the current view, after the tool filter.
     pub fn row_count(&self) -> usize {
         let Some(r) = &self.report else { return 0 };
@@ -161,7 +225,7 @@ impl App {
         }
     }
 
-    fn key(&mut self, k: KeyEvent, wake: &Sender<()>) {
+    fn key(&mut self, k: KeyEvent, wake: &Wake) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(10))
             || (k.code == KeyCode::Char('c') && ctrl)
@@ -196,7 +260,7 @@ impl App {
                 self.set_view(View::ALL[(i + View::ALL.len() - 1) % View::ALL.len()]);
             }
             KeyCode::F(5) | KeyCode::Char('r') => {
-                let _ = wake.send(());
+                wake.rescan();
             }
             KeyCode::F(6) | KeyCode::Char('s') if self.view == View::Sessions => {
                 self.sort = self.sort.next();
@@ -219,9 +283,45 @@ impl App {
     }
 }
 
-fn spawn_worker(refresh: Duration) -> (Receiver<Msg>, Sender<()>) {
+fn spawn_quota_worker(tx: Sender<Msg>) -> QuotaWorker {
+    spawn_quota_worker_with(tx, Duration::from_secs(60), |stopping| {
+        agy::query_quota_until(Duration::from_secs(30), || stopping.load(Ordering::Relaxed))
+    })
+}
+
+fn spawn_quota_worker_with(
+    tx: Sender<Msg>,
+    interval: Duration,
+    mut query: impl FnMut(&AtomicBool) -> Option<QuotaSnapshot> + Send + 'static,
+) -> QuotaWorker {
+    let (wake, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !stopping.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            let result = query(&stopping);
+            if stopping.load(Ordering::Relaxed) || tx.send(Msg::Quota(result)).is_err() {
+                return;
+            }
+            match rx.recv_timeout(interval.saturating_sub(started.elapsed())) {
+                Ok(()) => while rx.try_recv().is_ok() {},
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+    QuotaWorker {
+        wake,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn spawn_worker(refresh: Duration, agy_quota: bool) -> (Receiver<Msg>, Wake) {
     let (tx, rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let quota = agy_quota.then(|| spawn_quota_worker(tx.clone()));
     std::thread::spawn(move || {
         let mut scanner = Scanner::default();
         let mut first = true;
@@ -229,7 +329,7 @@ fn spawn_worker(refresh: Duration) -> (Receiver<Msg>, Sender<()>) {
             let t = Instant::now();
             let changed = scanner.refresh();
             let msg = if changed || first {
-                Msg::Data(Arc::new(scanner.collect()), t.elapsed())
+                Msg::Data(scanner.collect(), t.elapsed())
             } else {
                 Msg::Checked(t.elapsed())
             };
@@ -243,7 +343,13 @@ fn spawn_worker(refresh: Duration) -> (Receiver<Msg>, Sender<()>) {
             }
         }
     });
-    (rx, wake_tx)
+    (
+        rx,
+        Wake {
+            scan: wake_tx,
+            quota,
+        },
+    )
 }
 
 /// Render a single frame as plain text (like `top -b`), for scripts and checks.
@@ -257,8 +363,11 @@ pub fn once(opts: &Opts, width: u16, height: u16) -> String {
     let t = Instant::now();
     scanner.refresh();
     let mut app = App::new(opts);
-    app.data = Some(Arc::new(scanner.collect()));
     app.scan_time = t.elapsed();
+    let mut data = scanner.collect();
+    app.quota = QuotaState::once(opts.agy_quota);
+    app.quota.apply(&mut data);
+    app.data = Some(data);
     app.changed_at = Some(Instant::now());
     app.rebuild();
     let mut term = match Terminal::new(TestBackend::new(width, height)) {
@@ -290,7 +399,7 @@ fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
 }
 
 pub fn run(opts: Opts) -> io::Result<()> {
-    let (rx, wake) = spawn_worker(opts.refresh);
+    let (rx, wake) = spawn_worker(opts.refresh, opts.agy_quota);
     let mut app = App::new(&opts);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &rx, &wake);
@@ -302,23 +411,13 @@ fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     rx: &Receiver<Msg>,
-    wake: &Sender<()>,
+    wake: &Wake,
 ) -> io::Result<()> {
     let mut built = Instant::now();
     while !app.quit {
         let mut fresh = false;
         while let Ok(msg) = rx.try_recv() {
-            let now = Instant::now();
-            match msg {
-                Msg::Data(data, took) => {
-                    app.data = Some(data);
-                    app.scan_time = took;
-                    app.changed_at = Some(now);
-                    fresh = true;
-                }
-                Msg::Checked(took) => app.scan_time = took,
-            }
-            app.checked_at = Some(now);
+            fresh |= app.update(msg);
         }
         // Rebuild on new data, and every second so "ago", rates and windows tick.
         if fresh || built.elapsed() >= Duration::from_secs(1) {
@@ -341,6 +440,92 @@ mod tests {
     use super::*;
     use crate::model::{Event as UsageEvent, Usage};
 
+    #[test]
+    fn quota_worker_polls_immediately_on_schedule_and_on_rescan_without_running_agy() {
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_quota_worker_with(tx, Duration::from_millis(40), |_| None);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Msg::Quota(None)
+        ));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Msg::Quota(None)
+        ));
+        drop(worker);
+
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), |_| None);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Msg::Quota(None)
+        ));
+        let (scan, scans) = mpsc::channel();
+        let wake = Wake {
+            scan,
+            quota: Some(worker),
+        };
+        let mut app = app_with_ties();
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &wake);
+        assert_eq!(scans.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Msg::Quota(None)
+        ));
+    }
+
+    #[test]
+    fn quota_worker_cancels_an_in_flight_query_on_drop() {
+        let (tx, _) = mpsc::channel();
+        let (started, ready) = mpsc::channel();
+        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), move |stopping| {
+            started.send(()).unwrap();
+            while !stopping.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(worker);
+    }
+
+    #[test]
+    fn quota_arriving_before_or_after_scan_survives_rescans_and_failure_clears_it() {
+        let snapshot = agy::parse_quota(r#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.25},{"id":"3p-weekly","remaining_fraction":0.5}]}]}}}"#, 123).unwrap();
+        for before_scan in [false, true] {
+            let mut app = App::new(&Opts {
+                refresh: Duration::from_secs(2),
+                days: 14,
+                agy_quota: true,
+            });
+            if !before_scan {
+                app.update(Msg::Data(Collected::default(), Duration::ZERO));
+            }
+            assert!(app.update(Msg::Quota(Some(snapshot))));
+            for _ in 0..2 {
+                app.update(Msg::Data(Collected::default(), Duration::ZERO));
+                let data = app.data.as_ref().unwrap();
+                assert_eq!(data.limits[2].unwrap().primary.unwrap().used_percent, 75.0);
+                assert!(data.agy_third_party_limits.is_some());
+            }
+            assert!(app.update(Msg::Quota(None)));
+            app.rebuild();
+            let report = app.report.as_ref().unwrap();
+            assert!(report.limits[2].is_none());
+            assert_eq!(
+                report.agy_quota_status,
+                crate::model::AgyQuotaStatus::Failed
+            );
+            assert!(report.agy_third_party_limits.is_none());
+        }
+        let mut off = app_with_ties();
+        off.update(Msg::Data(Collected::default(), Duration::ZERO));
+        assert_eq!(
+            off.data.as_ref().unwrap().agy_quota_status,
+            crate::model::AgyQuotaStatus::Off
+        );
+    }
+
     fn app_with_ties() -> App {
         let now = chrono::Local::now().timestamp();
         let events = Tool::ALL
@@ -362,11 +547,12 @@ mod tests {
         let mut app = App::new(&Opts {
             refresh: Duration::from_secs(2),
             days: 14,
+            agy_quota: false,
         });
-        app.data = Some(Arc::new(Collected {
+        app.data = Some(Collected {
             events,
             ..Collected::default()
-        }));
+        });
         app.rebuild();
         app
     }
@@ -414,12 +600,13 @@ mod tests {
                 ..Usage::default()
             },
         });
-        app.data = Some(Arc::new(Collected {
+        app.data = Some(Collected {
             events,
             ..Collected::default()
-        }));
+        });
         app.rebuild();
-        let (wake, _) = mpsc::channel();
+        let (scan, _) = mpsc::channel();
+        let wake = Wake { scan, quota: None };
         let check = |app: &App| match app.table.selected() {
             Some(i) => assert!(i < app.row_count()),
             None => assert_eq!(app.row_count(), 0),
@@ -446,7 +633,7 @@ mod tests {
                 }
             }
         }
-        app.data = Some(Arc::new(Collected::default()));
+        app.data = Some(Collected::default());
         app.rebuild();
         check(&app);
     }
@@ -454,7 +641,8 @@ mod tests {
     #[test]
     fn dashboard_keys_toggle_sessions_change_range_and_rescan() {
         let mut app = app_with_ties();
-        let (wake, rx) = mpsc::channel();
+        let (scan, rx) = mpsc::channel();
+        let wake = Wake { scan, quota: None };
         let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE), &wake);
         assert_eq!(app.view, View::Dashboard);
         assert_eq!(app.row_count(), 0);
@@ -489,7 +677,8 @@ mod tests {
 
     #[test]
     fn quit_keys_work_from_the_dashboard_sessions_and_help() {
-        let (wake, _) = mpsc::channel();
+        let (scan, _) = mpsc::channel();
+        let wake = Wake { scan, quota: None };
         for view in View::ALL {
             for help in [false, true] {
                 for key in [

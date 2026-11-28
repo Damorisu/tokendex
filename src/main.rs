@@ -19,6 +19,7 @@ OPTIONS
   -d, --days <N>      initial range: 7, 14, 30, 60 or 90 (default 14)
       --json          print one snapshot as JSON and exit
       --once          print one frame as plain text and exit (like top -b)
+      --no-agy-quota  disable agy /usage (also TOKENDEX_NO_AGY_QUOTA=1)
   -h, --help          show this help
   -V, --version       show version
 
@@ -31,6 +32,7 @@ SOURCES
           ~/.claude/usage.json                 (official 5h / 7d limits)
   codex   ~/.codex/sessions, archived_sessions   (CODEX_HOME)
   agy     ~/.gemini/antigravity{-cli,}/conversations/*.db  (read without touching agy's files)
+          agy -p /usage --output-format json   (official limits, every 60s)
 ";
 
 fn die(msg: &str) -> ! {
@@ -43,6 +45,7 @@ fn main() {
     let mut days = 14usize;
     let mut json = false;
     let mut once = false;
+    let mut agy_quota = std::env::var_os("TOKENDEX_NO_AGY_QUOTA").is_none_or(|v| v != "1");
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -57,6 +60,7 @@ fn main() {
             }
             "--json" => json = true,
             "--once" => once = true,
+            "--no-agy-quota" => agy_quota = false,
             "-r" | "--refresh" => {
                 refresh = args
                     .next()
@@ -78,7 +82,9 @@ fn main() {
     if json {
         let mut scanner = scan::Scanner::default();
         scanner.refresh();
-        let report = stats::build(&scanner.collect(), days, chrono::Local::now().timestamp());
+        let mut data = scanner.collect();
+        sources::agy::QuotaState::once(agy_quota).apply(&mut data);
+        let report = stats::build(&data, days, chrono::Local::now().timestamp());
         let text = serde_json::to_string_pretty(&stats::to_json(&report)).unwrap_or_default();
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
@@ -93,6 +99,7 @@ fn main() {
         let opts = tui::Opts {
             refresh: Duration::from_secs(refresh),
             days,
+            agy_quota,
         };
         let frame = tui::once(&opts, w, h);
         let _ = std::io::stdout().lock().write_all(frame.as_bytes());
@@ -104,6 +111,7 @@ fn main() {
     if let Err(e) = tui::run(tui::Opts {
         refresh: Duration::from_secs(refresh),
         days,
+        agy_quota,
     }) {
         die(&e.to_string());
     }

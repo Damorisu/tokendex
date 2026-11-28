@@ -1,6 +1,6 @@
 //! Aggregation: turns raw events into everything the dashboard draws.
 
-use crate::model::{Collected, RateSnapshot, RateWindow, SourceInfo, Tool, Usage};
+use crate::model::{AgyQuotaStatus, Collected, RateSnapshot, RateWindow, SourceInfo, Tool, Usage};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -161,6 +161,8 @@ pub struct Report {
     pub sessions: Vec<SessionRow>,
     pub first_ts: Option<i64>,
     pub limits: [Option<RateSnapshot>; 3],
+    pub agy_quota_status: AgyQuotaStatus,
+    pub agy_third_party_limits: Option<RateSnapshot>,
     pub sources: [SourceInfo; 3],
 }
 
@@ -311,6 +313,8 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
         sessions,
         first_ts,
         limits: c.limits,
+        agy_quota_status: c.agy_quota_status,
+        agy_third_party_limits: c.agy_third_party_limits,
         sources: c.sources,
     }
 }
@@ -382,6 +386,17 @@ pub fn to_json(r: &Report) -> serde_json::Value {
             }),
         );
     }
+    tools["agy"].as_object_mut().unwrap().extend([
+        ("quota_status".into(), json!(r.agy_quota_status)),
+        (
+            "third_party_rate_limits".into(),
+            json!(r.agy_third_party_limits.map(|s| json!({
+                "observed_at": s.ts,
+                "primary": window(s.primary.and_then(|w| WindowStats::new(w, r.now))),
+                "secondary": window(s.secondary.and_then(|w| WindowStats::new(w, r.now))),
+            }))),
+        ),
+    ]);
     json!({
         "generated_at": r.now,
         "range_days": r.days,

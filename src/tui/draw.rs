@@ -154,7 +154,9 @@ fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
         }
     }
     let digits = block_number(&number);
-    let mut lines: Vec<Line> = if inner.height >= 3 && digits[0].width() <= inner.width as usize {
+    let digits_width = digits[0].width();
+    let large = inner.height >= 3 && digits_width <= inner.width as usize;
+    let mut lines: Vec<Line> = if large {
         digits
             .into_iter()
             .map(|s| Line::styled(s, bold()))
@@ -182,7 +184,64 @@ fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
     );
     lines.push(Line::styled(summary, dim()));
     f.render_widget(Paragraph::new(lines), inner);
+    if large && digits_width + 2 < inner.width as usize {
+        let info = Rect::new(
+            inner.x + digits_width as u16 + 2,
+            inner.y,
+            inner.width - digits_width as u16 - 2,
+            3,
+        );
+        let rate: f64 = r.tools.iter().map(|s| s.rate[1]).sum();
+        let live: usize = r.tools.iter().map(|s| s.live).sum();
+        let mut notes = vec![
+            format!("now ~{}/min", human_f(rate)),
+            format!("{live} live sessions"),
+        ];
+        if let Some(first) = first_to_run_out(r) {
+            notes.push(first);
+        }
+        let lines: Vec<_> = notes
+            .into_iter()
+            .map(|s| {
+                if s.width() <= info.width as usize {
+                    Line::styled(s, dim())
+                } else {
+                    Line::default()
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), info);
+    }
     draw_live_chart(f, graph, r);
+}
+
+fn first_to_run_out(r: &Report) -> Option<String> {
+    Tool::ALL
+        .into_iter()
+        .flat_map(|t| {
+            r.tools[t.idx()]
+                .windows
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(i, w)| {
+                    let w = w?;
+                    let minutes = w.eta_minutes?;
+                    (minutes.is_finite()
+                        && minutes >= 0.0
+                        && w.resets_at
+                            .is_none_or(|at| minutes * 60.0 < at.saturating_sub(r.now) as f64))
+                    .then_some((t, i, minutes))
+                })
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(t, i, minutes)| {
+            format!(
+                "first to run out: {} {} in ~{}",
+                t.name(),
+                if i == 0 { "5h" } else { "week" },
+                dur((minutes * 60.0).ceil() as i64)
+            )
+        })
 }
 
 /// Compact three-row glyphs made only of full and half blocks.
@@ -390,7 +449,7 @@ fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let width = inner.width as usize;
-    let now = format!("now {}/min ", human_f(s.rate[0]));
+    let now = format!("now ~{}/min ", human_f(s.rate[1]));
     let mut current = vec![Span::raw(now.clone())];
     current.extend(minute_spark(
         &s.minutes,
@@ -425,7 +484,7 @@ fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
             None => "ETA unavailable".into(),
         }
     };
-    let lines = if has_limits {
+    let mut lines = if has_limits {
         match inner.height {
             0 => vec![],
             1 => vec![current],
@@ -449,10 +508,15 @@ fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
             ],
         }
     } else if inner.height < 4 {
-        vec![Line::styled("limits not reported", dim()), current, totals]
+        let note = if t == Tool::Agy {
+            r.agy_quota_status.note()
+        } else {
+            "limits not reported"
+        };
+        vec![Line::styled(note, dim()), current, totals]
     } else {
         let note = if t == Tool::Agy {
-            "agy reports no quota"
+            r.agy_quota_status.note()
         } else {
             ""
         };
@@ -464,7 +528,40 @@ fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
             totals,
         ]
     };
+    if t == Tool::Agy
+        && inner.height >= 5
+        && let Some(third_party) = third_party_line(r, width)
+    {
+        // Keep the extra allowance on one line; optional reset detail yields first.
+        if lines.len() >= inner.height as usize {
+            lines.remove(if lines.len() == 7 { 3 } else { lines.len() - 1 });
+        }
+        lines.push(Line::styled(third_party, dim()));
+    }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn third_party_line(r: &Report, width: usize) -> Option<String> {
+    let s = r.agy_third_party_limits?;
+    let left = |w: Option<crate::model::RateWindow>| {
+        w.map_or_else(
+            || "?".into(),
+            |w| {
+                let left = if w.resets_at.is_some_and(|at| at <= r.now) {
+                    100.0
+                } else {
+                    100.0 - w.used_percent.clamp(0.0, 100.0)
+                };
+                format!("{left:.0}%")
+            },
+        )
+    };
+    let text = format!(
+        "Claude/GPT in agy · 5h {} · wk {} left",
+        left(s.primary),
+        left(s.secondary)
+    );
+    (text.width() <= width).then_some(text)
 }
 
 fn draw_grid(f: &mut Frame, area: Rect, r: &Report) {
@@ -970,10 +1067,10 @@ fn heatmap_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
     key.extend((1..=5).map(cell));
     key.push(Span::styled(" more", dim()));
     if max > 0 {
-        key.push(Span::styled(
-            format!(" · brightest {} in one hour", human(max)),
-            dim(),
-        ));
+        let detail = format!(" · brightest {} in one hour", human(max));
+        if key.iter().map(Span::width).sum::<usize>() + detail.width() <= width {
+            key.push(Span::styled(detail, dim()));
+        }
     }
     lines.push(Line::from(key));
     lines
@@ -1025,15 +1122,17 @@ mod tests {
         let mut app = App::new(&Opts {
             refresh: Duration::from_secs(2),
             days: 14,
+            agy_quota: true,
         });
-        app.data = Some(Arc::new(Collected {
+        app.data = Some(Collected {
             events,
             limits: [snapshot(64.0, 96.0), snapshot(84.0, 50.0), None],
             sources: [SourceInfo {
                 found: true,
                 files: 1,
             }; 3],
-        }));
+            ..Collected::default()
+        });
         app.rebuild();
         app
     }
@@ -1048,6 +1147,90 @@ mod tests {
         );
         assert_eq!(text.lines().count(), h as usize);
         text
+    }
+
+    #[test]
+    fn agy_quota_and_third_party_allowance_fit_or_hide_at_card_breakpoints() {
+        let mut app = app_with_data(3);
+        let data = app.data.as_mut().unwrap();
+        data.limits[2] = data.limits[0];
+        data.agy_third_party_limits = data.limits[1];
+        data.agy_quota_status = crate::model::AgyQuotaStatus::Ready;
+        app.rebuild();
+        let text = render(&mut app, 140, 45);
+        assert!(
+            text.contains("Claude/GPT in agy · 5h 16% · wk 50% left"),
+            "{text}"
+        );
+        assert!(!render(&mut app, 120, 45).contains("Claude/GPT in agy"));
+        for w in [0, 40, 60, 79, 80, 100, 119, 120, 140, 220] {
+            for h in [0, 10, 20, 30, 45, 60] {
+                render(&mut app, w, h);
+            }
+        }
+        for (state, note) in [
+            (crate::sources::agy::QuotaState::Off, "agy quota off"),
+            (
+                crate::sources::agy::QuotaState::Finished(None),
+                "agy /usage failed",
+            ),
+        ] {
+            state.apply(app.data.as_mut().unwrap());
+            app.rebuild();
+            assert!(render(&mut app, 140, 45).contains(note));
+        }
+    }
+
+    #[test]
+    fn card_now_uses_the_same_five_minute_rate_as_eta() {
+        let mut app = app_with_data(1);
+        for event in &mut app.data.as_mut().unwrap().events {
+            event.ts -= 90;
+        }
+        app.rebuild();
+        let stats = &app.report.as_ref().unwrap().tools[0];
+        assert_eq!(stats.rate[0], 0.0);
+        assert!(stats.rate[1] > 0.0);
+        assert!(stats.windows[0].unwrap().eta_minutes.is_some());
+        let text = render(&mut app, 140, 45);
+        assert_eq!(text.matches("now ~18.2K/min").count(), 3, "{text}");
+        assert!(text.contains("now ~54.5K/min"));
+    }
+
+    #[test]
+    fn header_shows_the_first_limit_that_will_run_out_before_its_reset() {
+        let mut app = app_with_data(1);
+        let r = app.report.as_mut().unwrap();
+        for s in &mut r.tools {
+            for w in s.windows.iter_mut().flatten() {
+                w.eta_minutes = None;
+            }
+        }
+        r.tools[0].windows[0].as_mut().unwrap().eta_minutes = Some(69.0);
+        r.tools[1].windows[0].as_mut().unwrap().eta_minutes = Some(80.0);
+        r.tools[1].windows[1].as_mut().unwrap().eta_minutes = Some(70.0);
+        assert_eq!(
+            first_to_run_out(r).as_deref(),
+            Some("first to run out: Claude 5h in ~1h09m")
+        );
+        let text = render(&mut app, 140, 45);
+        assert!(
+            text.contains("first to run out: Claude 5h in ~1h09m"),
+            "{text}"
+        );
+        assert!(text.contains("3 live sessions"));
+    }
+
+    #[test]
+    fn heatmap_legend_drops_the_entire_brightest_suffix_when_it_does_not_fit() {
+        let app = app_with_data(3);
+        let r = app.report.as_ref().unwrap();
+        for width in 40..=220 {
+            assert!(heatmap_lines(r, width).last().unwrap().width() <= width);
+        }
+        let legend = |width| heatmap_lines(r, width).last().unwrap().to_string();
+        assert!(!legend(40).contains("brightest"));
+        assert!(legend(120).contains(" · brightest "));
     }
 
     #[test]
@@ -1093,6 +1276,7 @@ mod tests {
                 let mut loading = App::new(&Opts {
                     refresh: Duration::from_secs(2),
                     days: 14,
+                    agy_quota: true,
                 });
                 render(&mut loading, w, h);
             }
@@ -1117,7 +1301,7 @@ mod tests {
             "as of 3m ago",
             "tokens left · resets 1h10m",
             "limits not reported",
-            "agy reports no quota",
+            "agy /usage pending",
             "Daily tokens",
             "Today · token composition",
             "Activity by hour",
@@ -1203,6 +1387,7 @@ mod tests {
         let mut app = App::new(&Opts {
             refresh: Duration::from_secs(2),
             days: 14,
+            agy_quota: true,
         });
         assert!(render(&mut app, 80, 24).contains("Scanning logs"));
     }

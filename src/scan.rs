@@ -229,6 +229,7 @@ impl Scanner {
                 info(1, self.codex.len()),
                 info(2, self.agy.len()),
             ],
+            ..Collected::default()
         }
     }
 }

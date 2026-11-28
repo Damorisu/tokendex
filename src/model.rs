@@ -90,6 +90,27 @@ pub struct RateSnapshot {
     pub secondary: Option<RateWindow>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyQuotaStatus {
+    #[default]
+    Pending,
+    Ready,
+    Off,
+    Failed,
+}
+
+impl AgyQuotaStatus {
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Pending => "agy /usage pending",
+            Self::Ready => "",
+            Self::Off => "agy quota off",
+            Self::Failed => "agy /usage failed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SourceInfo {
     pub found: bool,
@@ -101,6 +122,9 @@ pub struct Collected {
     pub events: Vec<Event>,
     /// Tool order: Claude, Codex, agy.
     pub limits: [Option<RateSnapshot>; 3],
+    pub agy_quota_status: AgyQuotaStatus,
+    /// Separate allowance for Claude/GPT models accessed through agy.
+    pub agy_third_party_limits: Option<RateSnapshot>,
     pub sources: [SourceInfo; 3],
 }
 
