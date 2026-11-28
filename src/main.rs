@@ -9,7 +9,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 const HELP: &str = "\
-tokendex — live token usage for claude, codex and agy (htop-style)
+tokendex — live token usage dashboard for claude, codex and agy
 
 USAGE
   tokendex [options]
@@ -23,10 +23,12 @@ OPTIONS
   -V, --version       show version
 
 KEYS
-  F1 help · F2 range · F3 tool filter · F4/Tab view · F5 rescan · F6 sort · F10/q quit
+  q/Esc/Ctrl-C quit · r rescan · ←/→ or [/] range · Tab sessions/dashboard · ? help
+  Sessions: t tool filter · s sort · ↑/↓ select · PgUp/PgDn scroll
 
 SOURCES
   claude  ~/.claude/projects/**/*.jsonl          (CLAUDE_CONFIG_DIR)
+          ~/.claude/usage.json                 (official 5h / 7d limits)
   codex   ~/.codex/sessions, archived_sessions   (CODEX_HOME)
   agy     ~/.gemini/antigravity{-cli,}/conversations/*.db  (read without touching agy's files)
 ";
@@ -88,7 +90,10 @@ fn main() {
         let env = |k: &str| std::env::var(k).ok()?.parse::<u16>().ok();
         let w = env("COLUMNS").unwrap_or(w).min(400);
         let h = env("LINES").unwrap_or(h).min(200);
-        let opts = tui::Opts { refresh: Duration::from_secs(refresh), days };
+        let opts = tui::Opts {
+            refresh: Duration::from_secs(refresh),
+            days,
+        };
         let frame = tui::once(&opts, w, h);
         let _ = std::io::stdout().lock().write_all(frame.as_bytes());
         return;
@@ -96,7 +101,10 @@ fn main() {
     if !std::io::stdout().is_terminal() {
         die("the dashboard needs a terminal; use --json for scripts");
     }
-    if let Err(e) = tui::run(tui::Opts { refresh: Duration::from_secs(refresh), days }) {
+    if let Err(e) = tui::run(tui::Opts {
+        refresh: Duration::from_secs(refresh),
+        days,
+    }) {
         die(&e.to_string());
     }
 }

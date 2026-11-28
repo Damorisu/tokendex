@@ -82,7 +82,7 @@ pub struct RateWindow {
     pub resets_at: Option<i64>,
 }
 
-/// Codex writes its real plan limits into every `token_count` event.
+/// A tool's officially reported plan limits and their observation time.
 #[derive(Clone, Copy, Debug)]
 pub struct RateSnapshot {
     pub ts: i64,
@@ -99,7 +99,8 @@ pub struct SourceInfo {
 #[derive(Default)]
 pub struct Collected {
     pub events: Vec<Event>,
-    pub codex_limits: Option<RateSnapshot>,
+    /// Tool order: Claude, Codex, agy.
+    pub limits: [Option<RateSnapshot>; 3],
     pub sources: [SourceInfo; 3],
 }
 
@@ -126,16 +127,37 @@ mod tests {
 
     #[test]
     fn usage_saturates_instead_of_wrapping() {
-        let mut usage = Usage { input: u64::MAX, output: 1, cache_read: u64::MAX, cache_write: 1 };
+        let mut usage = Usage {
+            input: u64::MAX,
+            output: 1,
+            cache_read: u64::MAX,
+            cache_write: 1,
+        };
         assert_eq!(usage.total(), u64::MAX);
         assert_eq!(usage.cache(), u64::MAX);
-        usage.add(&Usage { input: 1, output: u64::MAX, cache_read: 1, cache_write: u64::MAX });
-        assert_eq!([usage.input, usage.output, usage.cache_read, usage.cache_write], [u64::MAX; 4]);
+        usage.add(&Usage {
+            input: 1,
+            output: u64::MAX,
+            cache_read: 1,
+            cache_write: u64::MAX,
+        });
+        assert_eq!(
+            [
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.cache_write
+            ],
+            [u64::MAX; 4]
+        );
     }
 
     #[test]
     fn project_name_is_the_last_component() {
-        assert_eq!(project_name("/Users/a/ projects/tokendex/").as_deref(), Some("tokendex"));
+        assert_eq!(
+            project_name("/Users/a/ projects/tokendex/").as_deref(),
+            Some("tokendex")
+        );
         assert_eq!(project_name("/"), None);
     }
 }

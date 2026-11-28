@@ -1,139 +1,268 @@
-//! Screen layout, htop-style:
-//!
-//!   title bar
-//!   meters  — 5h window gauges, live sessions | totals, token rate (load average)
-//!   chart   — stacked daily columns
-//!   panel   — Sessions / Models / Activity
-//!   F-key bar
+//! Usage dashboard, with the existing session table available on Tab.
 
 use super::theme::*;
 use super::{App, Sort, View};
 use crate::fmt::{ago, dur, ellipsize, human, human_f, md, nice_ceil};
-use crate::model::Tool;
-use crate::stats::{BLOCK_SECS, Report, SPARK_MIN, SessionRow};
+use crate::model::{Tool, Usage};
+use crate::stats::{Report, SPARK_MIN, SessionRow, WindowStats};
 use chrono::{Local, TimeZone};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Widget};
+use ratatui::widgets::{
+    Axis, Block, BorderType, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Widget,
+};
 use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [title, body, footer] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
-    draw_title(f, title, app);
-    draw_footer(f, footer);
-
+    let [body, footer] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    draw_footer(f, footer, app.view);
     let Some(report) = app.report.take() else {
-        let msg = Paragraph::new(Line::styled("Scanning logs…", dim())).alignment(Alignment::Center);
-        f.render_widget(msg, Rect { y: body.y + body.height / 2, height: 1, ..body });
+        if body.height > 0 {
+            f.render_widget(
+                Paragraph::new(Line::styled("Scanning logs…", dim())).alignment(Alignment::Center),
+                Rect {
+                    y: body.y + body.height / 2,
+                    height: 1,
+                    ..body
+                },
+            );
+        }
         return;
     };
-    let r = &report;
-
-    let wide = body.width >= 100;
-    let meters_h = if wide { 5 } else { 10 };
-    let chart_h = if body.height >= meters_h + 18 { (body.height / 3).clamp(8, 14) } else { 0 };
-    let [meters, chart, panel] = Layout::vertical([
-        Constraint::Length(meters_h),
-        Constraint::Length(chart_h),
-        Constraint::Fill(1),
-    ])
-    .areas(body);
-
-    draw_meters(f, meters, r, wide);
-    if chart_h > 0 {
-        draw_chart(f, chart, r);
+    match app.view {
+        View::Dashboard => dashboard(f, body, &report),
+        View::Sessions => session_panel(f, body, &report, app),
     }
-    draw_panel(f, panel, r, app);
     if app.help {
-        draw_help(f, body);
+        draw_help(f, body, app);
     }
     app.report = Some(report);
 }
 
-// ── chrome ──────────────────────────────────────────────────────────────────
+fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(AXIS))
+        .title(title)
+}
 
-fn draw_title(f: &mut Frame, area: Rect, app: &App) {
-    let left = Line::from(vec![
-        Span::styled(" tokendex", bold()),
-        Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), dim()),
+fn draw_footer(f: &mut Frame, area: Rect, view: View) {
+    let target = if view == View::Dashboard {
+        "sessions"
+    } else {
+        "dashboard"
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            format!("q quit · r rescan · ←/→ range · Tab {target} · ? help"),
+            dim(),
+        )),
+        area,
+    );
+}
+
+fn draw_help(f: &mut Frame, area: Rect, app: &App) {
+    let lines = [
+        "q / Esc / Ctrl-C  quit",
+        "r                 rescan now",
+        "← / → or [ / ]    range: 7 / 14 / 30 / 60 / 90 days",
+        "Tab / Shift-Tab   dashboard / sessions",
+        "?                 help (any other key closes)",
+        "Sessions: t filter · s sort · ↑↓ / j k select · PgUp/PgDn",
+        "",
+        "Gauges fill with the remaining official allowance.",
+        "≈ tokens left and ETA are estimates from logged tokens.",
+        "ETA uses the last 5 minutes; below 1% used it is unknown.",
+        "Expired windows show 100% left until a fresh snapshot.",
+        "● live: usage recorded in the last 2 minutes.",
+    ]
+    .map(|s| Line::styled(s, dim()));
+    let w = area.width.min(66);
+    let h = area.height.min(lines.len() as u16 + 2);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, popup);
+    let title = Line::from(vec![
+        Span::styled(" ? Help ", Style::new().fg(KEY_FG).bg(KEY_BG)),
+        Span::styled(format!("· rescan every {}s ", app.refresh.as_secs()), dim()),
     ]);
-    // Optional facts are added only while they fit beside the name.
-    let mut right = vec![Span::raw(format!("{} ", Local::now().format("%a %m/%d %H:%M:%S")))];
-    let mut room = (area.width as usize).saturating_sub(left.width() + right[0].width() + 2);
-    let mut extras = Vec::new();
-    if let Some(t) = app.changed_at {
-        extras.push(format!(" ·  new data {} ago  ", ago(t.elapsed().as_secs() as i64)));
+    f.render_widget(Paragraph::new(lines.to_vec()).block(panel(title)), popup);
+}
+
+fn dashboard(f: &mut Frame, area: Rect, r: &Report) {
+    let stacked = area.width < 80;
+    let min_cards = if stacked { 6 } else { 2 };
+    let header_h = area.height.saturating_sub(min_cards).min(7);
+    let cards_h = area
+        .height
+        .saturating_sub(header_h)
+        .min(if stacked { 27 } else { 9 });
+    let [header, cards, charts] = Layout::vertical([
+        Constraint::Length(header_h),
+        Constraint::Length(cards_h),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    draw_header(f, header, r);
+    let card_areas: [Rect; 3] = if stacked {
+        Layout::vertical([Constraint::Fill(1); 3]).areas(cards)
+    } else {
+        Layout::horizontal([Constraint::Fill(1); 3]).areas(cards)
+    };
+    for (t, card) in Tool::ALL.into_iter().zip(card_areas) {
+        draw_card(f, card, r, t);
     }
-    extras.push(format!(" ·  scan {}ms every {}s ", app.scan_time.as_millis(), app.refresh.as_secs()));
-    for e in extras {
-        if e.width() <= room {
-            room -= e.width();
-            right.push(Span::styled(e, dim()));
+    draw_grid(f, charts, r);
+}
+
+fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
+    let left_pct = if area.width >= 120 { 42 } else { 50 };
+    let [totals, graph] = Layout::horizontal([
+        Constraint::Percentage(left_pct),
+        Constraint::Percentage(100 - left_pct),
+    ])
+    .areas(area);
+    let block = panel(Span::styled(" tokendex · today ", bold()));
+    let inner = block.inner(totals);
+    f.render_widget(block, totals);
+    let sum = |pick: fn(&crate::stats::ToolStats) -> u64| {
+        r.tools.iter().map(pick).fold(0u64, u64::saturating_add)
+    };
+    let today = sum(|s| s.today.total());
+    let mut number = human(today);
+    while block_number(&number)[0].width() > inner.width as usize {
+        let Some(dot) = number.find('.') else { break };
+        let end = number.len() - usize::from(number.ends_with(['K', 'M', 'B']));
+        if end > dot + 1 {
+            number.remove(end - 1);
+        }
+        if number
+            .as_bytes()
+            .get(dot + 1)
+            .is_none_or(|c| !c.is_ascii_digit())
+        {
+            number.remove(dot);
         }
     }
-    f.render_widget(Paragraph::new(left).style(Style::new().bg(HEADER_BG)), area);
-    f.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), area);
+    let digits = block_number(&number);
+    let mut lines: Vec<Line> = if inner.height >= 3 && digits[0].width() <= inner.width as usize {
+        digits
+            .into_iter()
+            .map(|s| Line::styled(s, bold()))
+            .collect()
+    } else {
+        vec![Line::styled(
+            format!("{} tokens today", human(today)),
+            bold(),
+        )]
+    };
+    let mut values = Vec::new();
+    for t in Tool::ALL {
+        values.push(Span::styled("■", tool(t.idx())));
+        values.push(Span::raw(format!(
+            " {}  ",
+            human(r.tools[t.idx()].today.total())
+        )));
+    }
+    lines.push(Line::from(values));
+    let summary = format!(
+        "7d {} · 30d {} · yday {}",
+        human(sum(|s| s.week.total())),
+        human(sum(|s| s.month.total())),
+        human(sum(|s| s.yesterday.total()))
+    );
+    lines.push(Line::styled(summary, dim()));
+    f.render_widget(Paragraph::new(lines), inner);
+    draw_live_chart(f, graph, r);
 }
 
-fn draw_footer(f: &mut Frame, area: Rect) {
-    let keys = [
-        ("F1", "Help"),
-        ("F2", "Range"),
-        ("F3", "Tool"),
-        ("F4", "View"),
-        ("F5", "Rescan"),
-        ("F6", "Sort"),
-        ("F10", "Quit"),
-    ];
-    // Labels shrink on narrow terminals so every key stays visible.
-    let per_key = area.width as usize / keys.len();
+/// Compact three-row glyphs made only of full and half blocks.
+fn block_number(text: &str) -> [String; 3] {
+    let mut rows: [String; 3] = Default::default();
+    for c in text.chars() {
+        let glyph = match c {
+            '0' => ["█▀█", "█ █", "█▄█"],
+            '1' => [" ▀█", "  █", "  █"],
+            '2' => ["▀▀█", "▄▀▀", "█▄▄"],
+            '3' => ["▀▀█", " ▀█", "▄▄█"],
+            '4' => ["█ █", "▀▀█", "  █"],
+            '5' => ["█▀▀", "▀▀█", "▄▄█"],
+            '6' => ["█▀▀", "█▀█", "█▄█"],
+            '7' => ["▀▀█", "  █", "  █"],
+            '8' => ["█▀█", "█▀█", "█▄█"],
+            '9' => ["█▀█", "▀▀█", "▄▄█"],
+            '.' => [" ", " ", "▄"],
+            'K' => ["█ █", "██ ", "█ █"],
+            'M' => ["█▄█", "█▀█", "█ █"],
+            'B' => ["█▀▄", "█▀▄", "█▄▀"],
+            _ => [" ", " ", " "],
+        };
+        for (row, glyph) in rows.iter_mut().zip(glyph) {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(glyph);
+        }
+    }
+    rows
+}
+
+fn tool_legend() -> Line<'static> {
     let mut spans = Vec::new();
-    for (k, label) in keys {
-        let w = per_key.saturating_sub(k.len()).clamp(1, 7);
-        let cell: String = format!("{label:<w$}").chars().take(w).collect();
-        spans.push(Span::styled(k, bold()));
-        spans.push(Span::styled(cell, Style::new().fg(KEY_FG).bg(KEY_BG)));
+    for t in Tool::ALL {
+        spans.push(Span::styled(" ■", tool(t.idx())));
+        spans.push(Span::styled(format!(" {} ", t.name()), dim()));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    Line::from(spans)
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
-    let rows: [(&str, &str); 9] = [
-        ("F1  ? h", "this help (any key closes)"),
-        ("F2  ] [", "range: 7 / 14 / 30 / 60 / 90 days"),
-        ("F3  t", "filter by tool"),
-        ("F4  Tab 1-3", "switch view: Sessions / Models / Activity"),
-        ("F5  r", "rescan now"),
-        ("F6  s", "sort sessions"),
-        ("↑↓ PgUp PgDn", "move selection (also j k g G)"),
-        ("F10 q", "quit"),
-        ("", ""),
-    ];
-    let mut lines: Vec<Line> = rows
-        .iter()
-        .map(|(k, v)| Line::from(vec![Span::styled(format!(" {k:<14}"), bold()), Span::raw(*v)]))
-        .collect();
-    for note in [
-        " Gauge %: Codex = its real plan limit;",
-        "          Claude, agy = share of your busiest 5h window.",
-        " Rate: tokens per minute over the last 1 / 5 / 15 min.",
-        " ●  session logged usage in the last 2 minutes.",
-    ] {
-        lines.push(Line::styled(note, dim()));
-    }
-    let w = 62.min(area.width);
-    let h = (lines.len() as u16 + 2).min(area.height);
-    let popup = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
-    f.render_widget(Clear, popup);
-    let block = Block::bordered().border_style(Style::new().fg(AXIS)).title(Span::styled(" Help ", bold()));
-    f.render_widget(Paragraph::new(lines).block(block), popup);
+fn draw_live_chart(f: &mut Frame, area: Rect, r: &Report) {
+    let block = panel(Span::styled(" 60m · tokens/min ", bold())).title_bottom(tool_legend());
+    let points: [Vec<(f64, f64)>; 3] = std::array::from_fn(|t| {
+        r.tools[t]
+            .minutes
+            .iter()
+            .enumerate()
+            .map(|(m, &tokens)| ((m as i64 + 1 - SPARK_MIN as i64) as f64, tokens as f64))
+            .collect()
+    });
+    let max = r.tools.iter().flat_map(|s| s.minutes).max().unwrap_or(0);
+    let top = nice_ceil(max);
+    let data = Tool::ALL
+        .into_iter()
+        .map(|t| {
+            Dataset::default()
+                .data(&points[t.idx()])
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(tool(t.idx()))
+        })
+        .collect::<Vec<_>>();
+    let chart = Chart::new(data)
+        .block(block)
+        .x_axis(
+            Axis::default()
+                .bounds([-60.0, 0.0])
+                .style(Style::new().fg(AXIS))
+                .labels(["-60m", "-30m", "now"].map(|s| Line::styled(s, dim()))),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds([0.0, top as f64])
+                .style(Style::new().fg(AXIS))
+                .labels([Line::styled("0", dim()), Line::styled(human(top), dim())]),
+        );
+    f.render_widget(chart, area);
 }
-
-// ── small marks ─────────────────────────────────────────────────────────────
 
 fn gauge(frac: f64, cells: usize, c: Color) -> Vec<Span<'static>> {
     let e = (frac.clamp(0.0, 1.0) * (cells * 8) as f64).round() as usize;
@@ -145,11 +274,13 @@ fn gauge(frac: f64, cells: usize, c: Color) -> Vec<Span<'static>> {
         v.push(Span::styled(LEFT[rem], on));
         used += 1;
     }
-    v.push(Span::styled(" ".repeat(cells - used), Style::new().bg(TRACK)));
+    v.push(Span::styled(
+        " ".repeat(cells - used),
+        Style::new().bg(TRACK),
+    ));
     v
 }
 
-/// One glyph per value, scaled to the series max; zero shows a faint baseline.
 fn spark(values: &[u64], color: impl Fn(usize) -> Color) -> Vec<Span<'static>> {
     let max = values.iter().copied().max().unwrap_or(0).max(1);
     values
@@ -166,166 +297,382 @@ fn spark(values: &[u64], color: impl Fn(usize) -> Color) -> Vec<Span<'static>> {
         .collect()
 }
 
+/// Preserve the full hour and its peaks even when there are fewer than 60 cells.
+fn minute_spark(values: &[u64; SPARK_MIN], cells: usize, t: Tool) -> Vec<Span<'static>> {
+    let n = cells.min(SPARK_MIN);
+    let buckets: Vec<u64> = (0..n)
+        .map(|i| {
+            values[i * SPARK_MIN / n..(i + 1) * SPARK_MIN / n]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    spark(&buckets, |_| TOOL[t.idx()])
+}
+
+fn warning(left: f64) -> Option<(&'static str, Color)> {
+    if left < 5.0 {
+        Some(("▲ almost out", CRITICAL))
+    } else if left < 20.0 {
+        Some(("▲ low", WARNING))
+    } else {
+        None
+    }
+}
+
+fn window_line(label: &str, w: Option<WindowStats>, width: usize, t: Tool) -> Line<'static> {
+    let Some(w) = w else {
+        return Line::styled(format!("{label} limits not reported"), dim());
+    };
+    let left = 100.0 - w.used_percent;
+    let alert = warning(left);
+    let mut suffix = format!(" {left:.0}% left");
+    let badge_w = alert.map_or(0, |(s, _)| s.width() + 1);
+    if label.width() + 2 + suffix.width() + badge_w > width && alert.is_some() {
+        suffix = format!(" {left:.0}%");
+    }
+    let cells = width
+        .saturating_sub(label.width() + 1 + suffix.width() + badge_w)
+        .min(24);
+    let mut spans = vec![Span::raw(format!("{label} "))];
+    spans.extend(gauge(left / 100.0, cells, TOOL[t.idx()]));
+    spans.push(Span::raw(suffix));
+    if let Some((text, color)) = alert {
+        spans.push(Span::styled(format!(" {text}"), Style::new().fg(color)));
+    }
+    Line::from(spans)
+}
+
+fn window_detail(w: Option<WindowStats>, now: i64, width: usize) -> Line<'static> {
+    let Some(w) = w else { return Line::default() };
+    let reset = w
+        .resets_at
+        .map_or_else(|| "unknown".into(), |at| dur(at.saturating_sub(now)));
+    let tokens = w.remaining_tokens.map(human_f);
+    let text = match tokens {
+        Some(tokens) => {
+            let full = format!("≈ {tokens} tokens left · resets {reset}");
+            if full.width() <= width {
+                full
+            } else {
+                format!("≈{tokens} left · ↻{reset}")
+            }
+        }
+        None => format!("estimate pending · resets {reset}"),
+    };
+    // Keep the reset visible on narrow cards, including just-reset windows.
+    let text = if text.width() > width && w.remaining_tokens.is_none() {
+        format!("resets {reset} · estimate n/a")
+    } else {
+        text
+    };
+    Line::styled(text, dim())
+}
+
+fn draw_card(f: &mut Frame, area: Rect, r: &Report, t: Tool) {
+    let i = t.idx();
+    let s = &r.tools[i];
+    let mut title = tool_label(t).spans;
+    title.insert(0, Span::raw(" "));
+    if s.live > 0 {
+        title.extend([Span::styled(" ●", tool(i)), Span::raw(" live")]);
+    }
+    title.push(Span::raw(" "));
+    let mut block = panel(Line::from(title));
+    if let Some(snapshot) = r.limits[i] {
+        block = block.title_bottom(Line::styled(
+            format!(" as of {} ago ", ago(r.now.saturating_sub(snapshot.ts))),
+            dim(),
+        ));
+    }
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let width = inner.width as usize;
+    let now = format!("now {}/min ", human_f(s.rate[0]));
+    let mut current = vec![Span::raw(now.clone())];
+    current.extend(minute_spark(
+        &s.minutes,
+        width.saturating_sub(now.width()),
+        t,
+    ));
+    let current = Line::from(current);
+    let totals = Line::from(format!(
+        "today {} · 7d {}",
+        human(s.today.total()),
+        human(s.week.total())
+    ));
+    let has_limits = s.windows.iter().any(Option::is_some);
+    let eta = if s.rate[1] == 0.0 {
+        "ETA idle".into()
+    } else {
+        let (label, w) = if s.windows[0].is_some() {
+            ("5h", s.windows[0])
+        } else {
+            ("week", s.windows[1])
+        };
+        match w.and_then(|w| w.eta_minutes) {
+            Some(minutes) => {
+                let duration = dur((minutes * 60.0).ceil() as i64);
+                let full = format!("ETA {label} limit in ~{duration} at this rate");
+                if full.width() <= width {
+                    full
+                } else {
+                    format!("ETA {label} limit in ~{duration}")
+                }
+            }
+            None => "ETA unavailable".into(),
+        }
+    };
+    let lines = if has_limits {
+        match inner.height {
+            0 => vec![],
+            1 => vec![current],
+            2 => vec![current, totals],
+            3 | 4 => vec![window_line("5h", s.windows[0], width, t), current, totals],
+            5 | 6 => vec![
+                window_line("5h", s.windows[0], width, t),
+                window_line("week", s.windows[1], width, t),
+                current,
+                Line::styled(eta, dim()),
+                totals,
+            ],
+            _ => vec![
+                window_line("5h", s.windows[0], width, t),
+                window_detail(s.windows[0], r.now, width),
+                window_line("week", s.windows[1], width, t),
+                window_detail(s.windows[1], r.now, width),
+                current,
+                Line::styled(eta, dim()),
+                totals,
+            ],
+        }
+    } else if inner.height < 4 {
+        vec![Line::styled("limits not reported", dim()), current, totals]
+    } else {
+        let note = if t == Tool::Agy {
+            "agy reports no quota"
+        } else {
+            ""
+        };
+        vec![
+            Line::styled("limits not reported", dim()),
+            Line::styled(note, dim()),
+            Line::default(),
+            current,
+            totals,
+        ]
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_grid(f: &mut Frame, area: Rect, r: &Report) {
+    if area.height == 0 {
+        return;
+    }
+    if area.width >= 120 {
+        if area.height >= 18 {
+            let [top, bottom] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(12)]).areas(area);
+            let [daily, composition] = Layout::horizontal([Constraint::Fill(1); 2]).areas(top);
+            let [heat, models] = Layout::horizontal([Constraint::Fill(1); 2]).areas(bottom);
+            draw_daily(f, daily, r);
+            draw_composition(f, composition, r);
+            draw_heat(f, heat, r);
+            draw_models(f, models, r);
+        } else {
+            let [top, models] = Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(if area.height >= 12 { 6 } else { 0 }),
+            ])
+            .areas(area);
+            let [daily, composition] = Layout::horizontal([Constraint::Fill(1); 2]).areas(top);
+            draw_daily(f, daily, r);
+            draw_composition(f, composition, r);
+            if models.height > 0 {
+                draw_models(f, models, r);
+            }
+        }
+    } else {
+        // Drop the heatmap first, then models, as vertical room runs out.
+        let heat_h = if area.height >= 35 { 11 } else { 0 };
+        let models_h = if area.height >= 24 { 8 } else { 0 };
+        let [daily, composition, heat, models] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Length(heat_h),
+            Constraint::Length(models_h),
+        ])
+        .areas(area);
+        draw_daily(f, daily, r);
+        draw_composition(f, composition, r);
+        if heat.height > 0 {
+            draw_heat(f, heat, r);
+        }
+        if models.height > 0 {
+            draw_models(f, models, r);
+        }
+    }
+}
+
+fn draw_daily(f: &mut Frame, area: Rect, r: &Report) {
+    let block = panel(Line::from(vec![
+        Span::styled(" Daily tokens ", bold()),
+        Span::styled(format!("· {}d ", r.days), dim()),
+    ]))
+    .title_bottom(tool_legend());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(StackChart { r }, inner);
+}
+
+fn composition_bar(u: &Usage, cells: usize, t: Tool) -> Vec<Span<'static>> {
+    let values = [u.input as u128, u.output as u128, u.cache() as u128];
+    let total = values.iter().sum::<u128>();
+    if total == 0 {
+        return vec![Span::styled(" ".repeat(cells), Style::new().bg(TRACK))];
+    }
+    let mut sum = 0;
+    let mut prev = 0;
+    values
+        .into_iter()
+        .zip(["█", "▓", "░"])
+        .map(|(value, glyph)| {
+            sum += value;
+            let end = (sum * cells as u128 / total) as usize;
+            let span = Span::styled(glyph.repeat(end - prev), tool(t.idx()));
+            prev = end;
+            span
+        })
+        .collect()
+}
+
+fn draw_composition(f: &mut Frame, area: Rect, r: &Report) {
+    let block = panel(Span::styled(" Today · token composition ", bold()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut lines = vec![Line::styled("█ input · ▓ output · ░ cache (100%)", dim())];
+    for t in Tool::ALL {
+        let s = &r.tools[t.idx()].today;
+        let mut label = tool_label(t).spans;
+        if inner.height >= 7 {
+            label.push(Span::raw(format!(
+                "  input {} · output {} · cache {}",
+                human(s.input),
+                human(s.output),
+                human(s.cache())
+            )));
+            lines.push(Line::from(label));
+            lines.push(Line::from(composition_bar(s, inner.width as usize, t)));
+        } else {
+            label.push(Span::raw(
+                " ".repeat(8usize.saturating_sub(t.name().width() + 2)),
+            ));
+            let numbers = format!(
+                " I:{} O:{} C:{}",
+                human(s.input),
+                human(s.output),
+                human(s.cache())
+            );
+            let cells = (inner.width as usize)
+                .saturating_sub(Line::from(label.clone()).width() + numbers.width() + 1);
+            label.extend(composition_bar(s, cells, t));
+            label.push(Span::raw(numbers));
+            lines.push(Line::from(label));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_heat(f: &mut Frame, area: Rect, r: &Report) {
+    let block = panel(Span::styled(" Activity by hour · 7d ", bold()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(
+        Paragraph::new(
+            heatmap_lines(r, inner.width as usize)
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>(),
+        ),
+        inner,
+    );
+}
+
+fn draw_models(f: &mut Frame, area: Rect, r: &Report) {
+    let block = panel(Span::styled(format!(" Top models · {}d ", r.days), bold()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if r.models.is_empty() {
+        return empty(f, inner, "No usage in this range.".into());
+    }
+    let top = r.models[0].tokens.max(1);
+    let name_w = (inner.width as usize / 3).clamp(1, 32);
+    let bar_w = (inner.width as usize).saturating_sub(name_w + 12);
+    let lines = r
+        .models
+        .iter()
+        .take(inner.height as usize)
+        .map(|m| {
+            let name = ellipsize(&m.model, name_w);
+            Line::from(vec![
+                Span::styled("■ ", tool(m.tool.idx())),
+                Span::raw(format!(
+                    "{name}{} ",
+                    " ".repeat(name_w.saturating_sub(name.width()))
+                )),
+                hbar(m.tokens as f64 / top as f64, bar_w, TOOL[m.tool.idx()]),
+                Span::raw(format!(" {:>7}", human(m.tokens))),
+            ])
+        })
+        .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn hbar(frac: f64, cells: usize, c: Color) -> Span<'static> {
-    let e = ((frac.clamp(0.0, 1.0) * (cells * 8) as f64).round() as usize).max(1);
-    Span::styled(format!("{}{}", "█".repeat(e / 8), LEFT[e % 8]), Style::new().fg(c))
+    let e = (frac.clamp(0.0, 1.0) * (cells * 8) as f64).round() as usize;
+    let e = if frac > 0.0 && cells > 0 { e.max(1) } else { e };
+    let full = e / 8;
+    let rem = if e % 8 == 0 { "" } else { LEFT[e % 8] };
+    Span::styled(
+        format!(
+            "{}{rem}{}",
+            "█".repeat(full),
+            " ".repeat(cells.saturating_sub(full + usize::from(!rem.is_empty())))
+        ),
+        Style::new().fg(c),
+    )
+}
+
+fn tool_label(t: Tool) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("■", tool(t.idx())),
+        Span::raw(format!(" {}", t.name())),
+    ])
 }
 
 fn right(text: String) -> Cell<'static> {
     Cell::from(Line::from(text).alignment(Alignment::Right))
 }
 
-fn tool_label(t: Tool) -> Line<'static> {
-    Line::from(vec![Span::styled("■", tool(t.idx())), Span::raw(format!(" {}", t.name()))])
-}
-
-// ── meters ──────────────────────────────────────────────────────────────────
-
-fn draw_meters(f: &mut Frame, area: Rect, r: &Report, wide: bool) {
-    let (left, right) = if wide {
-        let [l, _, rr] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-        (l, rr)
-    } else {
-        let [l, rr] = Layout::vertical([Constraint::Length(5), Constraint::Length(5)]).areas(area);
-        (l, rr)
-    };
-    f.render_widget(Paragraph::new(window_lines(r, left.width as usize)), left);
-    f.render_widget(Paragraph::new(total_lines(r)), right);
-}
-
-fn window_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
-    let gauge_w = width.saturating_sub(9 + 34).clamp(8, 36);
-    let mut lines = Vec::new();
-    for t in Tool::ALL {
-        let i = t.idx();
-        let mut s = vec![Span::raw(" "), Span::styled(format!("{:<8}", t.name()), bold())];
-        if !r.sources[i].found {
-            s.push(Span::styled("not found", dim()));
-            lines.push(Line::from(s));
-            continue;
-        }
-        let codex = r.codex_limits.filter(|_| t == Tool::Codex);
-        if let Some((pct, reset)) = codex.and_then(|l| r.codex_window(l.primary)) {
-            s.extend(gauge(pct / 100.0, gauge_w, TOOL[i]));
-            s.push(Span::raw(format!("{:>5}", format!("{pct:.0}%"))));
-            s.push(Span::styled(" of limit", dim()));
-            if let Some((wp, _)) = codex.and_then(|l| r.codex_window(l.secondary)) {
-                s.push(Span::styled("  wk ", dim()));
-                s.push(Span::raw(format!("{wp:.0}%")));
-            }
-            match reset {
-                Some(at) => s.push(Span::styled(format!("  ↻ {}", dur(at - r.now)), dim())),
-                None => s.push(Span::styled("  reset", dim())),
-            }
-            if pct >= 95.0 {
-                s.push(Span::styled("  ▲ at limit", Style::new().fg(CRITICAL)));
-            } else if pct >= 80.0 {
-                s.push(Span::styled("  ▲ near limit", Style::new().fg(WARNING)));
-            }
-        } else {
-            let b = r.tools[i].block;
-            if b.active && b.peak > 0 {
-                let frac = b.tokens as f64 / b.peak as f64;
-                s.extend(gauge(frac, gauge_w, TOOL[i]));
-                s.push(Span::raw(format!("{:>5}", format!("{:.0}%", frac * 100.0))));
-                s.push(Span::styled(" of peak  ", dim()));
-                s.push(Span::raw(human(b.tokens)));
-                s.push(Span::styled(format!("  ↻ {}", dur(b.start + BLOCK_SECS - r.now)), dim()));
-            } else {
-                s.extend(gauge(0.0, gauge_w, TOOL[i]));
-                s.push(Span::styled("   idle", dim()));
-            }
-        }
-        lines.push(Line::from(s));
-    }
-
-    // Live: sessions active right now + last 30 minutes, each minute coloured by
-    // the tool that used the most tokens in it.
-    let live: usize = r.tools.iter().map(|t| t.live).sum();
-    let mut minutes = [0u64; SPARK_MIN];
-    let mut lead = [0usize; SPARK_MIN];
-    for m in 0..SPARK_MIN {
-        let per: Vec<u64> = r.tools.iter().map(|t| t.minutes[m]).collect();
-        minutes[m] = per.iter().fold(0, |a, b| a.saturating_add(*b));
-        lead[m] = (0..3).max_by_key(|&k| per[k]).unwrap_or(0);
-    }
-    let mut s = vec![Span::raw(" "), Span::styled(format!("{:<8}", "Live"), bold())];
-    let count = format!("{live} session{}  ", if live == 1 { "" } else { "s" });
-    // Newest minutes win when the column is narrow.
-    let n = width.saturating_sub(9 + count.width() + 5).min(SPARK_MIN);
-    s.push(Span::raw(count));
-    if n >= 5 {
-        let from = SPARK_MIN - n;
-        s.extend(spark(&minutes[from..], |m| TOOL[lead[from + m]]));
-        s.push(Span::styled(format!(" {n}m"), dim()));
-    }
-    lines.push(Line::from(s));
-    lines.push(Line::styled(" % Codex: plan limit · Claude/agy: vs. peak 5h", dim()));
-    lines
-}
-
-fn total_lines(r: &Report) -> Vec<Line<'static>> {
-    type Pick = fn(&crate::stats::ToolStats) -> u64;
-    let rows: [(&str, Pick); 4] = [
-        ("Today", |s| s.today.total()),
-        ("7 days", |s| s.week.total()),
-        ("30 days", |s| s.month.total()),
-        ("All time", |s| s.all.total()),
-    ];
-    let mut lines = Vec::new();
-    for (label, pick) in rows {
-        let total = r.tools.iter().map(pick).fold(0u64, u64::saturating_add);
-        let mut s = vec![Span::styled(format!(" {label:<9}"), bold()), Span::raw(format!("{:>7}", human(total)))];
-        for t in Tool::ALL.into_iter().filter(|t| r.sources[t.idx()].found) {
-            s.push(Span::raw("   "));
-            s.push(Span::styled("■", tool(t.idx())));
-            s.push(Span::raw(format!(" {:<6}", human(pick(&r.tools[t.idx()])))));
-        }
-        lines.push(Line::from(s));
-    }
-    let mut s = vec![Span::styled(format!(" {:<9}", "Rate"), bold())];
-    for k in 0..3 {
-        let v: f64 = r.tools.iter().map(|t| t.rate[k]).sum();
-        s.push(Span::raw(format!("{:>7}", human_f(v))));
-    }
-    s.push(Span::styled("  /min · 1 5 15m", dim()));
-    lines.push(Line::from(s));
-    lines
-}
-
-// ── daily chart ─────────────────────────────────────────────────────────────
-
-fn draw_chart(f: &mut Frame, area: Rect, r: &Report) {
-    let totals: Vec<u64> = r.daily.iter().map(|d| d.1.iter().fold(0u64, |a, b| a.saturating_add(*b))).collect();
-    let mut title = vec![
-        Span::styled(" Daily tokens ", bold()),
-        Span::styled(format!("· last {} days ", r.days), dim()),
-    ];
-    let mut legend = Vec::new();
-    for t in Tool::ALL.into_iter().filter(|t| r.sources[t.idx()].found) {
-        legend.push(Span::styled(" ■", tool(t.idx())));
-        legend.push(Span::styled(format!(" {} ", t.name()), dim()));
-    }
-    if let Some((pi, &max)) = totals.iter().enumerate().max_by_key(|(_, v)| **v).filter(|(_, v)| **v > 0) {
-        let active = totals.iter().filter(|v| **v > 0).count().max(1) as u128;
-        let avg = (totals.iter().map(|&v| v as u128).sum::<u128>() / active) as u64;
-        // Peak and average are extras: drop them before they collide with the legend.
-        let mut used = Line::from(title.clone()).width() + Line::from(legend.clone()).width() + 4;
-        for part in [format!("· peak {} {} ", md(r.daily[pi].0), human(max)), format!("· avg {}/day ", human(avg))] {
-            if used + part.width() <= area.width as usize {
-                used += part.width();
-                title.push(Span::styled(part, dim()));
-            }
-        }
-    }
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(Style::new().fg(AXIS))
-        .title_top(Line::from(title))
-        .title_top(Line::from(legend).right_aligned());
+fn session_panel(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
+    let title = Line::from(vec![
+        Span::styled(format!(" {} ", app.view.name()), bold()),
+        Span::styled(
+            format!(
+                "· {}d · tool {} · sort {} · t filter · s sort ",
+                r.days,
+                app.filter.map_or("all", Tool::name),
+                app.sort.name()
+            ),
+            dim(),
+        ),
+    ]);
+    let block = panel(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(StackChart { r }, inner);
+    sessions(f, inner, r, app);
 }
 
 struct StackChart<'a> {
@@ -365,7 +712,11 @@ impl Widget for StackChart<'_> {
         };
         let bw = if slot == 1 { 1 } else { slot - 1 };
 
-        let max = shown.iter().map(|d| d.1.iter().fold(0u64, |a, b| a.saturating_add(*b))).max().unwrap_or(0);
+        let max = shown
+            .iter()
+            .map(|d| d.1.iter().fold(0u64, |a, b| a.saturating_add(*b)))
+            .max()
+            .unwrap_or(0);
         let top = nice_ceil(max);
         let scale = (rows * 8) as f64 / top as f64;
         let cols: Vec<[usize; 3]> = shown
@@ -397,7 +748,14 @@ impl Widget for StackChart<'_> {
             };
             let grid = !label.is_empty();
             buf.set_string(area.x, y, format!("{label:>6}"), dim());
-            put(buf, area.x + LABEL, y, if grid { "┤" } else { "│" }, Some(AXIS), None);
+            put(
+                buf,
+                area.x + LABEL,
+                y,
+                if grid { "┤" } else { "│" },
+                Some(AXIS),
+                None,
+            );
             if grid {
                 for dx in 0..plot_w as u16 {
                     put(buf, plot_x + dx, y, "┈", Some(GRID), None);
@@ -440,75 +798,57 @@ fn stack_cell(buf: &mut Buffer, x: u16, y: u16, cum: &[usize; 3], row: usize) {
     let Some(bot) = seg_at(base) else { return };
     match seg_at(base + 7) {
         Some(t) if t == bot => put(buf, x, y, "█", Some(TOOL[bot]), None),
-        Some(t) => put(buf, x, y, LOWER[cum[bot] - base], Some(TOOL[bot]), Some(TOOL[t])),
+        Some(t) => put(
+            buf,
+            x,
+            y,
+            LOWER[cum[bot] - base],
+            Some(TOOL[bot]),
+            Some(TOOL[t]),
+        ),
         None => put(buf, x, y, LOWER[cum[2] - base], Some(TOOL[bot]), None),
     }
 }
 
-// ── panel ───────────────────────────────────────────────────────────────────
-
-fn draw_panel(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
-    let mut tabs = vec![Span::raw(" ")];
-    for (i, v) in View::ALL.iter().enumerate() {
-        let label = format!(" {} {} ", i + 1, v.name());
-        tabs.push(if *v == app.view {
-            Span::styled(label, Style::new().fg(KEY_FG).bg(KEY_BG).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(label, dim())
-        });
-        tabs.push(Span::raw(" "));
-    }
-    // Status pieces in priority order; each is shown only while it fits beside the tabs.
-    let mut pieces = vec![(" tool ", app.filter.map_or("all", |t| t.name()).to_string())];
-    pieces.push((" · range ", format!("{}d", r.days)));
-    if app.view == View::Sessions {
-        pieces.push((" · sort ", app.sort.name().to_string()));
-    }
-    let mut room = (area.width as usize).saturating_sub(Line::from(tabs.clone()).width() + 4);
-    let mut info = Vec::new();
-    for (key, value) in pieces {
-        let w = key.width() + value.width();
-        if w > room {
-            break;
-        }
-        room -= w;
-        info.push(Span::styled(key, dim()));
-        info.push(Span::raw(value));
-    }
-    info.push(Span::raw(" "));
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(Style::new().fg(AXIS))
-        .title_top(Line::from(tabs))
-        .title_top(Line::from(info).right_aligned());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    match app.view {
-        View::Sessions => sessions(f, inner, r, app),
-        View::Models => models(f, inner, r, app),
-        View::Activity => activity(f, inner, r),
-    }
-}
-
 fn empty(f: &mut Frame, area: Rect, text: String) {
-    f.render_widget(Paragraph::new(Line::styled(format!(" {text}"), dim())), area);
+    f.render_widget(
+        Paragraph::new(Line::styled(format!(" {text}"), dim())),
+        area,
+    );
 }
 
 fn header_style() -> Style {
-    Style::new().fg(INK2).bg(HEADER_BG).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(INK2)
+        .bg(HEADER_BG)
+        .add_modifier(Modifier::BOLD)
 }
 
 fn sessions(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
-    let rows: Vec<&SessionRow> = r.sessions.iter().filter(|s| app.filter.is_none_or(|t| t == s.tool)).collect();
+    let rows: Vec<&SessionRow> = r
+        .sessions
+        .iter()
+        .filter(|s| app.filter.is_none_or(|t| t == s.tool))
+        .collect();
     if rows.is_empty() {
         return empty(f, area, format!("No sessions in the last {} days.", r.days));
     }
     let w = area.width;
     let (show_model, show_started, show_split) = (w >= 72, w >= 92, w >= 118);
-    let mark = |s: Sort, name: &str| if app.sort == s { format!("{name}▼") } else { name.to_string() };
+    let mark = |s: Sort, name: &str| {
+        if app.sort == s {
+            format!("{name}▼")
+        } else {
+            name.to_string()
+        }
+    };
 
     let mut head = vec![Cell::from(""), Cell::from("TOOL"), Cell::from("PROJECT")];
-    let mut widths = vec![Constraint::Length(1), Constraint::Length(8), Constraint::Fill(1)];
+    let mut widths = vec![
+        Constraint::Length(1),
+        Constraint::Length(8),
+        Constraint::Fill(1),
+    ];
     if show_model {
         head.push(Cell::from("MODEL"));
         widths.push(Constraint::Length(20));
@@ -550,12 +890,20 @@ fn sessions(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
             }
             if show_started {
                 let started = Local.timestamp_opt(s.first, 0).single().map(|t| {
-                    if t.date_naive() == today { t.format("%H:%M").to_string() } else { t.format("%m/%d %H:%M").to_string() }
+                    if t.date_naive() == today {
+                        t.format("%H:%M").to_string()
+                    } else {
+                        t.format("%m/%d %H:%M").to_string()
+                    }
                 });
                 cells.push(Cell::from(Span::styled(started.unwrap_or_default(), dim())));
             }
             let last = Line::from(ago(r.now - s.last)).alignment(Alignment::Right);
-            cells.push(Cell::from(if live { last.style(bold()) } else { last.style(dim()) }));
+            cells.push(Cell::from(if live {
+                last.style(bold())
+            } else {
+                last.style(dim())
+            }));
             cells.push(right(human(s.usage.total())));
             if show_split {
                 cells.push(right(human(s.usage.input)));
@@ -574,100 +922,16 @@ fn sessions(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
     f.render_stateful_widget(table, area, &mut app.table);
 }
 
-fn models(f: &mut Frame, area: Rect, r: &Report, app: &mut App) {
-    let rows: Vec<_> = r.models.iter().filter(|m| app.filter.is_none_or(|t| t == m.tool)).collect();
-    if rows.is_empty() {
-        return empty(f, area, format!("No usage in the last {} days.", r.days));
-    }
-    let total = rows.iter().fold(0u64, |a, m| a.saturating_add(m.tokens)).max(1);
-    let top = rows.iter().map(|m| m.tokens).max().unwrap_or(1).max(1);
-    // MODEL(≥20) TOOL(8) TOKENS(7) bar SHARE(5) SESSIONS(8) + spacing
-    let bar_w = (area.width as usize).saturating_sub(20 + 8 + 7 + 5 + 8 + 6).clamp(6, 48);
-    let body: Vec<Row> = rows
-        .iter()
-        .map(|m| {
-            Row::new(vec![
-                Cell::from(m.model.to_string()),
-                Cell::from(tool_label(m.tool)),
-                right(human(m.tokens)),
-                Cell::from(Line::from(hbar(m.tokens as f64 / top as f64, bar_w, TOOL[m.tool.idx()]))),
-                right(format!("{:.0}%", m.tokens as f64 * 100.0 / total as f64)),
-                right(m.sessions.to_string()),
-            ])
-        })
-        .collect();
-    let head = Row::new(vec![
-        Cell::from("MODEL"),
-        Cell::from("TOOL"),
-        right("TOKENS".into()),
-        Cell::from("SHARE OF TOP MODEL"),
-        right("%".into()),
-        right("SESSIONS".into()),
-    ])
-    .style(header_style());
-    let widths = [
-        Constraint::Fill(1),
-        Constraint::Length(8),
-        Constraint::Length(7),
-        Constraint::Length(bar_w as u16),
-        Constraint::Length(5),
-        Constraint::Length(8),
-    ];
-    let table = Table::new(body, widths)
-        .header(head)
-        .row_highlight_style(Style::new().bg(SELECT_BG))
-        .column_spacing(1);
-    f.render_stateful_widget(table, area, &mut app.table);
-}
-
-fn activity(f: &mut Frame, area: Rect, r: &Report) {
-    let [heat_area, _, table_area] =
-        Layout::vertical([Constraint::Length(11), Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    f.render_widget(Paragraph::new(heatmap_lines(r, heat_area.width as usize)), heat_area);
-
-    let head = Row::new(
-        ["TOOL", "TODAY", "7 DAYS", "30 DAYS", &format!("{}D", r.days), "INPUT", "OUTPUT", "CACHE", "SESSIONS", "LIVE"]
-            .into_iter()
-            .enumerate()
-            .map(|(k, h)| if k == 0 { Cell::from(h.to_string()) } else { right(h.to_string()) })
-            .collect::<Vec<_>>(),
-    )
-    .style(header_style());
-    let mut body = Vec::new();
-    for t in Tool::ALL {
-        let s = &r.tools[t.idx()];
-        if !r.sources[t.idx()].found {
-            body.push(Row::new(vec![Cell::from(tool_label(t)), Cell::from(Span::styled("  not found", dim()))]));
-            continue;
-        }
-        body.push(Row::new(vec![
-            Cell::from(tool_label(t)),
-            right(human(s.today.total())),
-            right(human(s.week.total())),
-            right(human(s.month.total())),
-            right(human(s.range.total())),
-            right(human(s.range.input)),
-            right(human(s.range.output)),
-            right(human(s.range.cache())),
-            right(s.sessions_range.to_string()),
-            right(s.live.to_string()),
-        ]));
-    }
-    let mut widths = vec![Constraint::Length(8)];
-    widths.extend([Constraint::Length(8); 9]);
-    let table = Table::new(body, widths).header(head).column_spacing(1);
-    let note = Line::styled(format!(" input · output · cache · sessions cover the last {} days", r.days), dim());
-    let [t, n] = Layout::vertical([Constraint::Length(5), Constraint::Length(1)]).areas(table_area);
-    f.render_widget(table, t);
-    f.render_widget(Paragraph::new(note), n);
-}
-
 fn heatmap_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
     const LABEL: usize = 10;
     let cell_w = if width >= LABEL + 48 + 8 { 2 } else { 1 };
     let max = r.heat.iter().flat_map(|d| d.1).max().unwrap_or(0);
     let level = |v: u64| -> usize {
-        if v == 0 || max == 0 { 0 } else { ((5.0 * (v as f64 / max as f64).sqrt()).ceil() as usize).clamp(1, 5) }
+        if v == 0 || max == 0 {
+            0
+        } else {
+            ((5.0 * (v as f64 / max as f64).sqrt()).ceil() as usize).clamp(1, 5)
+        }
     };
     let cell = |lv: usize| Span::styled(" ".repeat(cell_w), Style::new().bg(HEAT[lv]));
 
@@ -677,7 +941,10 @@ fn heatmap_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
     ])];
     for (d, hours) in &r.heat {
         let label = format!(" {:<9}", d.format("%a %-m/%-d"));
-        let mut s = vec![Span::styled(label, if *d == r.today { bold() } else { dim() })];
+        let mut s = vec![Span::styled(
+            label,
+            if *d == r.today { bold() } else { dim() },
+        )];
         s.extend(hours.iter().map(|v| cell(level(*v))));
         let day = hours.iter().fold(0u64, |a, b| a.saturating_add(*b));
         if day > 0 {
@@ -694,22 +961,28 @@ fn heatmap_lines(r: &Report, width: usize) -> Vec<Line<'static>> {
         axis.push_str(label);
     }
     lines.push(Line::styled(axis, dim()));
-    let mut key = vec![Span::styled(format!("{:<LABEL$}", ""), dim()), Span::styled("none ", dim()), cell(0)];
+    let mut key = vec![
+        Span::styled(format!("{:<LABEL$}", ""), dim()),
+        Span::styled("none ", dim()),
+        cell(0),
+    ];
     key.push(Span::styled("  less ", dim()));
     key.extend((1..=5).map(cell));
     key.push(Span::styled(" more", dim()));
     if max > 0 {
-        key.push(Span::styled(format!(" · brightest {} in one hour", human(max)), dim()));
+        key.push(Span::styled(
+            format!(" · brightest {} in one hour", human(max)),
+            dim(),
+        ));
     }
     lines.push(Line::from(key));
     lines
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::{App, Opts};
     use super::*;
-    use crate::model::{Collected, Event, SourceInfo, Usage};
+    use crate::model::{Collected, Event, RateSnapshot, RateWindow, SourceInfo};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::sync::Arc;
@@ -721,32 +994,205 @@ mod tests {
             .flat_map(|i| {
                 Tool::ALL.map(|tool| Event {
                     tool,
-                    ts: now - (i as i64) * 3700,
+                    ts: now - i as i64 * 3700,
                     model: Arc::from("모델-model-with-a-long-name-xyz".repeat(2)),
                     session: Arc::from(format!("session-{}", i % 7)),
                     project: (i % 2 == 0).then(|| Arc::from("tokendex")),
-                    usage: Usage { input: 1234, output: 567, cache_read: 89_000, cache_write: 10 },
+                    usage: Usage {
+                        input: 1234,
+                        output: 567,
+                        cache_read: 89_000,
+                        cache_write: 10,
+                    },
                 })
             })
             .collect();
-        let mut app = App::new(&Opts { refresh: Duration::from_secs(2), days: 14 });
-        app.data = Some(Arc::new(Collected { events, codex_limits: None, sources: [SourceInfo { found: true, files: 1 }; 3] }));
+        let snapshot = |primary, secondary| {
+            Some(RateSnapshot {
+                ts: now - 180,
+                primary: Some(RateWindow {
+                    used_percent: primary,
+                    window_minutes: 300,
+                    resets_at: Some(now + 4200),
+                }),
+                secondary: Some(RateWindow {
+                    used_percent: secondary,
+                    window_minutes: 10080,
+                    resets_at: Some(now + 86400),
+                }),
+            })
+        };
+        let mut app = App::new(&Opts {
+            refresh: Duration::from_secs(2),
+            days: 14,
+        });
+        app.data = Some(Arc::new(Collected {
+            events,
+            limits: [snapshot(64.0, 96.0), snapshot(84.0, 50.0), None],
+            sources: [SourceInfo {
+                found: true,
+                files: 1,
+            }; 3],
+        }));
         app.rebuild();
         app
     }
 
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let text = super::super::buffer_text(term.backend().buffer());
+        assert!(
+            text.lines().all(|line| line.width() <= w as usize),
+            "overflow at {w}×{h}"
+        );
+        assert_eq!(text.lines().count(), h as usize);
+        text
+    }
+
     #[test]
-    fn every_view_renders_at_any_size_without_panicking() {
+    fn dashboard_and_sessions_render_empty_and_busy_data_at_all_sizes() {
         for n in [0, 1, 300] {
             let mut app = app_with_data(n);
-            for (w, h) in [(40, 10), (60, 20), (80, 24), (100, 30), (120, 40), (220, 60)] {
-                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for (w, h) in [
+                (40, 10),
+                (60, 20),
+                (79, 40),
+                (80, 30),
+                (100, 30),
+                (119, 60),
+                (120, 40),
+                (140, 45),
+                (220, 60),
+            ] {
                 for view in View::ALL {
                     app.set_view(view);
                     for help in [false, true] {
                         app.help = help;
-                        term.draw(|f| draw(f, &mut app)).unwrap();
+                        render(&mut app, w, h);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_frames_and_layout_breakpoints_never_overflow() {
+        let mut app = app_with_data(3);
+        for w in [
+            0, 1, 2, 5, 10, 20, 39, 40, 60, 79, 80, 81, 119, 120, 121, 220,
+        ] {
+            for h in [0, 1, 2, 3, 5, 9, 10, 20, 24, 30, 45, 60] {
+                for view in View::ALL {
+                    app.set_view(view);
+                    for help in [false, true] {
+                        app.help = help;
+                        render(&mut app, w, h);
+                    }
+                }
+                let mut loading = App::new(&Opts {
+                    refresh: Duration::from_secs(2),
+                    days: 14,
+                });
+                render(&mut loading, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_shows_limits_graphs_and_plain_key_hints() {
+        let mut app = app_with_data(3);
+        assert_eq!(app.view, View::Dashboard);
+        let text = render(&mut app, 140, 45);
+        for label in [
+            "tokendex · today",
+            "60m · tokens/min",
+            "-60m",
+            "-30m",
+            "■ Claude",
+            "● live",
+            "36% left",
+            "▲ low",
+            "▲ almost out",
+            "as of 3m ago",
+            "tokens left · resets 1h10m",
+            "limits not reported",
+            "agy reports no quota",
+            "Daily tokens",
+            "Today · token composition",
+            "Activity by hour",
+            "Top models",
+            "q quit · r rescan · ←/→ range · Tab sessions · ? help",
+        ] {
+            assert!(text.contains(label), "missing {label}:\n{text}");
+        }
+        assert!(!text.contains("PROJECT"));
+        assert!(!text.contains("F1"));
+        assert!(text.starts_with('╭'));
+        app.set_view(View::Sessions);
+        let sessions = render(&mut app, 140, 45);
+        assert!(sessions.contains("PROJECT"));
+        assert!(!sessions.contains("60m · tokens/min"));
+        assert!(sessions.contains("Tab dashboard"));
+    }
+
+    #[test]
+    fn medium_layout_drops_heat_before_models_and_keeps_all_tool_cards() {
+        let mut app = app_with_data(3);
+        let small = render(&mut app, 80, 30);
+        for label in [
+            "■ Claude",
+            "■ Codex",
+            "■ agy",
+            "▲ almost out",
+            "▲ low",
+            "↻1h10m",
+            "Daily tokens",
+            "Today · token composition",
+        ] {
+            assert!(small.contains(label), "missing {label}:\n{small}");
+        }
+        assert!(!small.contains("Activity by hour"));
+        assert!(!small.contains("Top models"));
+        assert_eq!(
+            small
+                .lines()
+                .filter(|line| line.contains("I:") && line.contains("O:") && line.contains("C:"))
+                .count(),
+            3
+        );
+        let medium = render(&mut app, 100, 45);
+        assert!(medium.contains("Top models"));
+        assert!(!medium.contains("Activity by hour"));
+        let tall = render(&mut app, 100, 60);
+        assert!(tall.contains("Activity by hour"));
+        assert!(tall.contains("Top models"));
+        let narrow = render(&mut app, 79, 60);
+        let titles: Vec<_> = narrow
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("╭ ■"))
+            .collect();
+        assert_eq!(titles.len(), 3);
+        assert!(titles[0].1.contains("Claude"));
+        assert!(titles[1].1.contains("Codex"));
+        assert!(titles[2].1.contains("agy"));
+    }
+
+    #[test]
+    fn tool_colors_are_reserved_for_marks_and_graphs() {
+        let mut app = app_with_data(3);
+        for view in View::ALL {
+            app.set_view(view);
+            let mut term = Terminal::new(TestBackend::new(140, 45)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            for cell in term.backend().buffer().content() {
+                if TOOL.contains(&cell.fg) {
+                    assert!(
+                        !cell.symbol().chars().any(|c| c.is_alphanumeric()),
+                        "colored text: {}",
+                        cell.symbol()
+                    );
                 }
             }
         }
@@ -754,32 +1200,10 @@ mod tests {
 
     #[test]
     fn loading_screen_shows_before_the_first_scan() {
-        let mut app = App::new(&Opts { refresh: Duration::from_secs(2), days: 14 });
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| draw(f, &mut app)).unwrap();
-        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("Scanning logs"));
-    }
-
-    #[test]
-    fn tiny_frames_and_wide_text_stay_inside_the_terminal() {
-        let mut app = app_with_data(3);
-        for w in [0, 1, 2, 5, 10, 20, 39, 40, 60, 120] {
-            for h in [0, 1, 2, 3, 5, 9, 10, 24] {
-                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-                for view in View::ALL {
-                    app.set_view(view);
-                    for help in [false, true] {
-                        app.help = help;
-                        term.draw(|f| draw(f, &mut app)).unwrap();
-                        let text = super::super::buffer_text(term.backend().buffer());
-                        assert!(text.lines().all(|line| line.width() <= w as usize));
-                        assert_eq!(text.lines().count(), h as usize);
-                    }
-                }
-                let mut loading = App::new(&Opts { refresh: Duration::from_secs(2), days: 14 });
-                term.draw(|f| draw(f, &mut loading)).unwrap();
-            }
-        }
+        let mut app = App::new(&Opts {
+            refresh: Duration::from_secs(2),
+            days: 14,
+        });
+        assert!(render(&mut app, 80, 24).contains("Scanning logs"));
     }
 }

@@ -1,7 +1,7 @@
 //! Incremental scanner. Remembers every log file's size and mtime and only re-reads
 //! what changed: growing JSONL files are read from where the last pass stopped.
 
-use crate::model::{Collected, Event, SourceInfo};
+use crate::model::{Collected, Event, RateSnapshot, SourceInfo};
 use crate::sources::{agy, claude, codex};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -67,31 +67,41 @@ fn sync<T: Send>(
     let removed = map.len() != before;
     let retained = map.len();
     for p in found.keys() {
-        map.entry(p.clone()).or_insert_with(|| Entry { stamp: None, data: new(p) });
+        map.entry(p.clone()).or_insert_with(|| Entry {
+            stamp: None,
+            data: new(p),
+        });
     }
     let added = map.len() != retained;
-    let updated = map.par_iter_mut().map(|(p, e)| {
-        let st = found[p];
-        if e.stamp == Some(st) {
-            return false;
-        }
-        let append = e.stamp.is_some_and(|prev| st.appended_to(prev));
-        if update(p, &st, append, &mut e.data) {
-            e.stamp = Some(st);
-            return true;
-        }
-        false
-    }).reduce(|| false, |a, b| a || b);
+    let updated = map
+        .par_iter_mut()
+        .map(|(p, e)| {
+            let st = found[p];
+            if e.stamp == Some(st) {
+                return false;
+            }
+            let append = e.stamp.is_some_and(|prev| st.appended_to(prev));
+            if update(p, &st, append, &mut e.data) {
+                e.stamp = Some(st);
+                return true;
+            }
+            false
+        })
+        .reduce(|| false, |a, b| a || b);
     removed || added || updated
 }
 
 fn stamped(paths: Vec<PathBuf>) -> Vec<(PathBuf, Stamp)> {
-    paths.into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect()
+    paths
+        .into_iter()
+        .filter_map(|p| stamp(&p).map(|s| (p, s)))
+        .collect()
 }
 
 #[derive(Default)]
 pub struct Scanner {
     claude: Files<claude::ClaudeFile>,
+    claude_limits: Files<Option<RateSnapshot>>,
     codex: Files<codex::CodexFile>,
     agy: Files<Vec<Event>>,
     agy_ws_stamps: Vec<Option<Stamp>>,
@@ -103,7 +113,11 @@ impl Scanner {
     /// One pass over all sources. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
         let (c_roots, x_roots, a_roots) = (claude::roots(), codex::roots(), agy::roots());
-        let found = [!c_roots.is_empty(), !x_roots.is_empty(), !a_roots.is_empty()];
+        let found = [
+            !c_roots.is_empty(),
+            !x_roots.is_empty(),
+            !a_roots.is_empty(),
+        ];
         let mut changed = found != self.found;
         self.found = found;
 
@@ -113,6 +127,7 @@ impl Scanner {
             claude::ClaudeFile::new,
             |p, st, append, f| f.update(p, st.len, append),
         );
+        changed |= self.refresh_claude_limits(claude::usage_files());
         changed |= sync(
             &mut self.codex,
             stamped(codex::files(&x_roots)),
@@ -129,7 +144,9 @@ impl Scanner {
                     s.wal_len = w.len;
                     s.wal_mtime = w.mtime;
                     #[cfg(unix)]
-                    { s.wal_id = w.file_id; }
+                    {
+                        s.wal_id = w.file_id;
+                    }
                 }
                 Some(s)
             })
@@ -147,18 +164,42 @@ impl Scanner {
                     s.wal_len = w.len;
                     s.wal_mtime = w.mtime;
                     #[cfg(unix)]
-                    { s.wal_id = w.file_id; }
+                    {
+                        s.wal_id = w.file_id;
+                    }
                 }
                 Some((p, s))
             })
             .collect();
         let ws = self.workspaces.clone();
-        changed |= sync(&mut self.agy, agy_files, |_| Vec::new(), |p, _, _, ev| {
-            let Some(events) = agy::parse_db(p, &ws) else { return false };
-            *ev = events;
-            true
-        });
+        changed |= sync(
+            &mut self.agy,
+            agy_files,
+            |_| Vec::new(),
+            |p, _, _, ev| {
+                let Some(events) = agy::parse_db(p, &ws) else {
+                    return false;
+                };
+                *ev = events;
+                true
+            },
+        );
         changed
+    }
+
+    fn refresh_claude_limits(&mut self, paths: Vec<PathBuf>) -> bool {
+        sync(
+            &mut self.claude_limits,
+            stamped(paths),
+            |_| None,
+            |p, _, _, data| {
+                // An invalid or unreadable snapshot must clear the previous limits.
+                *data = std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|text| claude::parse_limits(&text));
+                true
+            },
+        )
     }
 
     pub fn collect(&self) -> Collected {
@@ -169,11 +210,25 @@ impl Scanner {
         let (codex_events, codex_limits) = codex::merge(codex_files.into_iter().map(|(_, f)| f));
         events.extend(codex_events);
         events.extend(self.agy.values().flat_map(|e| e.data.iter().cloned()));
-        let info = |i: usize, n: usize| SourceInfo { found: self.found[i], files: n };
+        let info = |i: usize, n: usize| SourceInfo {
+            found: self.found[i],
+            files: n,
+        };
         Collected {
             events,
-            codex_limits,
-            sources: [info(0, self.claude.len()), info(1, self.codex.len()), info(2, self.agy.len())],
+            limits: [
+                self.claude_limits
+                    .values()
+                    .filter_map(|e| e.data)
+                    .max_by_key(|s| s.ts),
+                codex_limits,
+                None,
+            ],
+            sources: [
+                info(0, self.claude.len()),
+                info(1, self.codex.len()),
+                info(2, self.agy.len()),
+            ],
         }
     }
 }
@@ -190,8 +245,12 @@ mod tests {
 
     fn line(tool: Tool, id: usize, tokens: u64) -> String {
         (match tool {
-            Tool::Claude => format!(r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:{id:02}Z","message":{{"id":"m{id}","usage":{{"input_tokens":{tokens}}}}}}}"#),
-            Tool::Codex => format!(r#"{{"timestamp":"2026-01-01T00:00:{id:02}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{tokens},"total_tokens":{tokens}}}}}}}}}"#),
+            Tool::Claude => format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:{id:02}Z","message":{{"id":"m{id}","usage":{{"input_tokens":{tokens}}}}}}}"#
+            ),
+            Tool::Codex => format!(
+                r#"{{"timestamp":"2026-01-01T00:00:{id:02}Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{tokens},"total_tokens":{tokens}}}}}}}}}"#
+            ),
             Tool::Agy => unreachable!(),
         }) + "\n"
     }
@@ -199,8 +258,18 @@ mod tests {
     fn refresh_file(s: &mut Scanner, tool: Tool, p: &Path) -> bool {
         let found = stamped(vec![p.to_owned()]);
         match tool {
-            Tool::Claude => sync(&mut s.claude, found, claude::ClaudeFile::new, |p, st, append, f| f.update(p, st.len, append)),
-            Tool::Codex => sync(&mut s.codex, found, codex::CodexFile::new, |p, st, append, f| f.update(p, st.len, append)),
+            Tool::Claude => sync(
+                &mut s.claude,
+                found,
+                claude::ClaudeFile::new,
+                |p, st, append, f| f.update(p, st.len, append),
+            ),
+            Tool::Codex => sync(
+                &mut s.codex,
+                found,
+                codex::CodexFile::new,
+                |p, st, append, f| f.update(p, st.len, append),
+            ),
             Tool::Agy => unreachable!(),
         }
     }
@@ -208,13 +277,19 @@ mod tests {
     fn assert_usage(s: &Scanner, count: usize, tokens: u64) {
         let c = s.collect();
         assert_eq!(c.events.len(), count);
-        assert_eq!(c.events.iter().map(|e| e.usage.total()).sum::<u64>(), tokens);
+        assert_eq!(
+            c.events.iter().map(|e| e.usage.total()).sum::<u64>(),
+            tokens
+        );
     }
 
     fn rewrite(p: &Path, text: &str) {
         let modified = std::fs::metadata(p).unwrap().modified().unwrap();
         std::fs::write(p, text).unwrap();
-        std::fs::File::open(p).unwrap().set_modified(modified + Duration::from_secs(1)).unwrap();
+        std::fs::File::open(p)
+            .unwrap()
+            .set_modified(modified + Duration::from_secs(1))
+            .unwrap();
     }
 
     #[test]
@@ -229,7 +304,12 @@ mod tests {
             std::fs::write(&p, format!("{a}{}", &b[..half])).unwrap();
             assert!(refresh_file(&mut s, tool, &p));
             assert_usage(&s, 1, 100);
-            std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b[half..].as_bytes()).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&p)
+                .unwrap()
+                .write_all(b[half..].as_bytes())
+                .unwrap();
             assert!(refresh_file(&mut s, tool, &p));
             assert_usage(&s, 2, if tool == Tool::Codex { 250 } else { 350 });
             assert!(!refresh_file(&mut s, tool, &p));
@@ -247,16 +327,31 @@ mod tests {
 
             // Shrink the physical file while keeping it longer than the offset
             // of the last complete line.
-            std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(&vec![b'x'; 4096]).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&p)
+                .unwrap()
+                .write_all(&vec![b'x'; 4096])
+                .unwrap();
             assert!(refresh_file(&mut s, tool, &p));
-            rewrite(&p, &(line(tool, 3, 900) + &line(tool, 4, 950) + &line(tool, 5, 975) + &line(tool, 6, 999)));
+            rewrite(
+                &p,
+                &(line(tool, 3, 900)
+                    + &line(tool, 4, 950)
+                    + &line(tool, 5, 975)
+                    + &line(tool, 6, 999)),
+            );
             assert!(refresh_file(&mut s, tool, &p));
             assert_usage(&s, 4, if tool == Tool::Codex { 999 } else { 3824 });
 
             #[cfg(unix)]
             {
                 let other = dir.path().join("replacement.jsonl");
-                std::fs::write(&other, a + &b + &line(tool, 5, 300) + &line(tool, 6, 400) + &line(tool, 7, 500)).unwrap();
+                std::fs::write(
+                    &other,
+                    a + &b + &line(tool, 5, 300) + &line(tool, 6, 400) + &line(tool, 7, 500),
+                )
+                .unwrap();
                 std::fs::rename(&other, &p).unwrap();
                 assert!(refresh_file(&mut s, tool, &p));
                 assert_usage(&s, 5, if tool == Tool::Codex { 500 } else { 1550 });
@@ -272,22 +367,73 @@ mod tests {
         let mut files = Files::<usize>::new();
         let p = PathBuf::from("log.jsonl");
         let attempts = AtomicUsize::new(0);
-        let refresh = |files: &mut Files<usize>| sync(
-            files, vec![(p.clone(), Stamp::default())], |_| 7,
-            |_, _, _, value| {
-                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return false;
-                }
-                *value = 42;
-                true
-            },
-        );
+        let refresh = |files: &mut Files<usize>| {
+            sync(
+                files,
+                vec![(p.clone(), Stamp::default())],
+                |_| 7,
+                |_, _, _, value| {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return false;
+                    }
+                    *value = 42;
+                    true
+                },
+            )
+        };
         assert!(refresh(&mut files));
         assert_eq!(files[&p].data, 7);
         assert!(refresh(&mut files));
         assert_eq!(files[&p].data, 42);
         assert!(!refresh(&mut files));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn claude_limits_track_size_mtime_corruption_and_removal() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("usage.json");
+        let mut scanner = Scanner::default();
+        let refresh = |scanner: &mut Scanner| scanner.refresh_claude_limits(vec![p.clone()]);
+        let snapshot = |pct| {
+            format!(r#"{{"five_hour":{{"used_percentage":{pct},"resets_at":20000}},"at":19000}}"#)
+        };
+        let used = |s: &Scanner| {
+            s.collect().limits[Tool::Claude.idx()]
+                .unwrap()
+                .primary
+                .unwrap()
+                .used_percent
+        };
+        assert!(!refresh(&mut scanner));
+        assert!(scanner.collect().limits.iter().all(Option::is_none));
+        std::fs::write(&p, snapshot(64)).unwrap();
+        assert!(refresh(&mut scanner));
+        assert_eq!(used(&scanner), 64.0);
+        assert!(!refresh(&mut scanner));
+        // Same length, different mtime.
+        rewrite(&p, &snapshot(42));
+        assert!(refresh(&mut scanner));
+        assert_eq!(used(&scanner), 42.0);
+        // Size alone changes while the mtime is kept.
+        let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::fs::write(&p, snapshot(7)).unwrap();
+        std::fs::File::open(&p)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(refresh(&mut scanner));
+        assert_eq!(used(&scanner), 7.0);
+        rewrite(&p, "{");
+        assert!(refresh(&mut scanner));
+        assert!(scanner.collect().limits[0].is_none());
+        assert!(!refresh(&mut scanner));
+        rewrite(&p, &snapshot(10));
+        assert!(refresh(&mut scanner));
+        assert_eq!(used(&scanner), 10.0);
+        std::fs::remove_file(&p).unwrap();
+        assert!(refresh(&mut scanner));
+        assert!(scanner.collect().limits[0].is_none());
     }
 
     /// Run against the real logs: `cargo test --release -- --ignored --nocapture`
@@ -303,7 +449,11 @@ mod tests {
         let second = t.elapsed();
         let t = Instant::now();
         let c = s.collect();
-        println!("first {first:?} · rescan {second:?} · collect {:?} · {} events", t.elapsed(), c.events.len());
+        println!(
+            "first {first:?} · rescan {second:?} · collect {:?} · {} events",
+            t.elapsed(),
+            c.events.len()
+        );
         assert!(second < first);
     }
 }

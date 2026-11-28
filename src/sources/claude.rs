@@ -5,7 +5,9 @@
 //! `message.id + requestId` when the files are merged.
 
 use super::{LineCursor, home, read_new_lines};
-use crate::model::{Event, Tool, Usage, contains, parse_ts, project_name};
+use crate::model::{
+    Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -49,9 +51,65 @@ pub fn roots() -> Vec<PathBuf> {
             .collect()
     } else {
         let h = home();
-        vec![h.join(".claude/projects"), h.join(".config/claude/projects")]
+        vec![
+            h.join(".claude/projects"),
+            h.join(".config/claude/projects"),
+        ]
     };
     roots.into_iter().filter(|r| r.is_dir()).collect()
+}
+
+/// Usage snapshots live beside the configuration, independently of transcripts.
+pub fn usage_files() -> Vec<PathBuf> {
+    usage_paths(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(), &home())
+}
+
+fn usage_paths(config: Option<&str>, home: &Path) -> Vec<PathBuf> {
+    match config {
+        Some(config) => config
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| PathBuf::from(s.trim()).join("usage.json"))
+            .collect(),
+        None => vec![home.join(".claude/usage.json")],
+    }
+}
+
+pub fn parse_limits(text: &str) -> Option<RateSnapshot> {
+    #[derive(Deserialize)]
+    struct Window {
+        used_percentage: f64,
+        resets_at: i64,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        five_hour: Option<Window>,
+        seven_day: Option<Window>,
+        at: i64,
+    }
+    let snapshot: Snapshot = serde_json::from_str(text).ok()?;
+    let window = |w: Window, minutes| -> Option<RateWindow> {
+        (w.used_percentage.is_finite() && (0.0..=100.0).contains(&w.used_percentage)).then_some(
+            RateWindow {
+                used_percent: w.used_percentage,
+                window_minutes: minutes,
+                resets_at: Some(w.resets_at),
+            },
+        )
+    };
+    let primary = match snapshot.five_hour {
+        Some(w) => Some(window(w, 300)?),
+        None => None,
+    };
+    let secondary = match snapshot.seven_day {
+        Some(w) => Some(window(w, 10080)?),
+        None => None,
+    };
+    (primary.is_some() || secondary.is_some()).then_some(RateSnapshot {
+        ts: snapshot.at,
+        primary,
+        secondary,
+    })
 }
 
 pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -73,12 +131,21 @@ pub struct ClaudeFile {
 
 impl ClaudeFile {
     pub fn new(p: &Path) -> Self {
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        ClaudeFile { cursor: LineCursor::default(), fallback_session: Arc::from(stem), events: Vec::new() }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ClaudeFile {
+            cursor: LineCursor::default(),
+            fallback_session: Arc::from(stem),
+            events: Vec::new(),
+        }
     }
 
     pub fn update(&mut self, p: &Path, len: u64, append: bool) -> bool {
-        let Some(read) = read_new_lines(p, &self.cursor, len, append) else { return false };
+        let Some(read) = read_new_lines(p, &self.cursor, len, append) else {
+            return false;
+        };
         if read.reset {
             *self = Self::new(p);
         }
@@ -118,7 +185,9 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
         if !contains(b, b"\"usage\"") || !contains(b, b"\"assistant\"") {
             continue;
         }
-        let Ok(l) = serde_json::from_str::<Line>(line) else { continue };
+        let Ok(l) = serde_json::from_str::<Line>(line) else {
+            continue;
+        };
         if l.kind.as_deref() != Some("assistant") {
             continue;
         }
@@ -128,7 +197,9 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
         if model == "<synthetic>" {
             continue;
         }
-        let Some(ts) = l.timestamp.as_deref().and_then(parse_ts) else { continue };
+        let Some(ts) = l.timestamp.as_deref().and_then(parse_ts) else {
+            continue;
+        };
         let usage = Usage {
             input: u.input_tokens.unwrap_or(0),
             output: u.output_tokens.unwrap_or(0),
@@ -143,7 +214,10 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
             (Some(id), None) => id.clone(),
             _ => String::new(),
         };
-        let session = l.session_id.map(Arc::from).unwrap_or_else(|| fallback_session.clone());
+        let session = l
+            .session_id
+            .map(Arc::from)
+            .unwrap_or_else(|| fallback_session.clone());
         out.push((
             key,
             Event {
@@ -155,5 +229,66 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
                 usage,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_limits_use_fixed_windows_and_the_observation_time() {
+        let snapshot = parse_limits(r#"{"five_hour":{"used_percentage":64,"resets_at":20000},"seven_day":{"used_percentage":12.5,"resets_at":700000},"at":19000}"#).unwrap();
+        assert_eq!(snapshot.ts, 19000);
+        let primary = snapshot.primary.unwrap();
+        assert_eq!(
+            (
+                primary.used_percent,
+                primary.window_minutes,
+                primary.resets_at
+            ),
+            (64.0, 300, Some(20000))
+        );
+        let secondary = snapshot.secondary.unwrap();
+        assert_eq!(
+            (
+                secondary.used_percent,
+                secondary.window_minutes,
+                secondary.resets_at
+            ),
+            (12.5, 10080, Some(700000))
+        );
+        assert!(parse_limits(r#"{"five_hour":null,"seven_day":{"used_percentage":0,"resets_at":700000},"at":19000}"#).unwrap().primary.is_none());
+        for broken in [
+            "",
+            "{",
+            "{}",
+            r#"{"at":1}"#,
+            r#"{"five_hour":{"used_percentage":64},"at":1}"#,
+            r#"{"five_hour":{"used_percentage":101,"resets_at":2},"at":1}"#,
+            r#"{"five_hour":{"used_percentage":-1,"resets_at":2},"at":1}"#,
+        ] {
+            assert!(parse_limits(broken).is_none(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn usage_path_honors_config_without_requiring_projects_to_exist() {
+        let home = Path::new("/home/test");
+        assert_eq!(
+            usage_paths(None, home),
+            vec![home.join(".claude/usage.json")]
+        );
+        assert_eq!(
+            usage_paths(Some("/tmp/config"), home),
+            vec![PathBuf::from("/tmp/config/usage.json")]
+        );
+        assert_eq!(
+            usage_paths(Some(" /tmp/a, /tmp/b, "), home),
+            vec![
+                PathBuf::from("/tmp/a/usage.json"),
+                PathBuf::from("/tmp/b/usage.json")
+            ]
+        );
     }
 }

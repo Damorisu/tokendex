@@ -8,8 +8,8 @@ use std::sync::Arc;
 pub const BLOCK_SECS: i64 = 5 * 3600;
 /// A session counts as live when it logged usage this recently.
 pub const LIVE_SECS: i64 = 120;
-/// Minutes of per-minute history kept for the header sparklines.
-pub const SPARK_MIN: usize = 30;
+/// Minutes of per-minute history kept for the live chart and tool cards.
+pub const SPARK_MIN: usize = 60;
 /// Load-average style windows, in minutes.
 pub const RATE_WINDOWS: [i64; 3] = [1, 5, 15];
 
@@ -24,9 +24,9 @@ pub struct Block {
     pub peak: u64,
 }
 
-#[derive(Default)]
 pub struct ToolStats {
     pub today: Usage,
+    pub yesterday: Usage,
     pub week: Usage,
     pub month: Usage,
     pub range: Usage,
@@ -38,6 +38,88 @@ pub struct ToolStats {
     pub rate: [f64; 3],
     /// Tokens per minute for the last SPARK_MIN minutes, oldest first.
     pub minutes: [u64; SPARK_MIN],
+    /// Primary / secondary officially reported windows.
+    pub windows: [Option<WindowStats>; 2],
+}
+
+impl Default for ToolStats {
+    fn default() -> Self {
+        Self {
+            today: Usage::default(),
+            yesterday: Usage::default(),
+            week: Usage::default(),
+            month: Usage::default(),
+            range: Usage::default(),
+            all: Usage::default(),
+            sessions_range: 0,
+            live: 0,
+            block: Block::default(),
+            rate: [0.0; 3],
+            minutes: [0; SPARK_MIN],
+            windows: [None; 2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WindowStats {
+    pub used_percent: f64,
+    pub window_minutes: u64,
+    pub resets_at: Option<i64>,
+    /// Unknown when the source did not report the official window boundaries.
+    pub tokens: Option<u64>,
+    pub remaining_tokens: Option<f64>,
+    pub eta_minutes: Option<f64>,
+}
+
+impl WindowStats {
+    fn new(w: RateWindow, now: i64) -> Option<Self> {
+        if !w.used_percent.is_finite() {
+            return None;
+        }
+        let expired = w.resets_at.is_some_and(|at| at <= now);
+        Some(Self {
+            used_percent: if expired {
+                0.0
+            } else {
+                w.used_percent.clamp(0.0, 100.0)
+            },
+            window_minutes: w.window_minutes,
+            resets_at: w.resets_at,
+            tokens: (w.resets_at.is_some() && w.window_minutes > 0).then_some(0),
+            remaining_tokens: None,
+            eta_minutes: None,
+        })
+    }
+
+    fn add(&mut self, ts: i64, tokens: u64) {
+        let Some(end) = self.resets_at else { return };
+        let seconds = i64::try_from(self.window_minutes)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(60);
+        if ts >= end.saturating_sub(seconds)
+            && ts < end
+            && let Some(sum) = &mut self.tokens
+        {
+            *sum = sum.saturating_add(tokens);
+        }
+    }
+
+    fn estimate(&mut self, rate: f64, now: i64) {
+        if self.resets_at.is_some_and(|at| at <= now) {
+            self.tokens = self.tokens.map(|_| 0);
+            return;
+        }
+        if self.used_percent >= 1.0 {
+            self.remaining_tokens = self
+                .tokens
+                .map(|tokens| tokens as f64 / self.used_percent * (100.0 - self.used_percent));
+            self.eta_minutes = self
+                .remaining_tokens
+                .filter(|_| rate > 0.0)
+                .map(|remaining| remaining / rate);
+        }
+    }
 }
 
 pub struct ModelRow {
@@ -78,23 +160,22 @@ pub struct Report {
     pub models: Vec<ModelRow>,
     pub sessions: Vec<SessionRow>,
     pub first_ts: Option<i64>,
-    pub codex_limits: Option<RateSnapshot>,
+    pub limits: [Option<RateSnapshot>; 3],
     pub sources: [SourceInfo; 3],
 }
 
-impl Report {
-    /// Codex's own plan usage, ignoring windows that have already reset.
-    pub fn codex_window(&self, w: Option<RateWindow>) -> Option<(f64, Option<i64>)> {
-        let w = w?;
-        let live = w.resets_at.is_none_or(|at| at > self.now);
-        Some(if live { (w.used_percent, w.resets_at) } else { (0.0, None) })
-    }
-}
-
 pub fn build(c: &Collected, days: usize, now: i64) -> Report {
-    let local_now = Local.timestamp_opt(now, 0).single().unwrap_or_else(Local::now);
+    let local_now = Local
+        .timestamp_opt(now, 0)
+        .single()
+        .unwrap_or_else(Local::now);
     let today = local_now.date_naive();
     let mut tools: [ToolStats; 3] = Default::default();
+    for (s, snapshot) in tools.iter_mut().zip(c.limits) {
+        if let Some(l) = snapshot {
+            s.windows = [l.primary, l.secondary].map(|w| w.and_then(|w| WindowStats::new(w, now)));
+        }
+    }
     let mut daily: Vec<(NaiveDate, [u64; 3])> = (0..days)
         .map(|i| (today - Duration::days((days - 1 - i) as i64), [0; 3]))
         .collect();
@@ -108,7 +189,9 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
     let mut first_ts: Option<i64> = None;
 
     for e in &c.events {
-        let Some(dt) = Local.timestamp_opt(e.ts, 0).single() else { continue };
+        let Some(dt) = Local.timestamp_opt(e.ts, 0).single() else {
+            continue;
+        };
         let t = e.tool.idx();
         let total = e.usage.total();
         let age = (today - dt.date_naive()).num_days();
@@ -121,6 +204,9 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
         }
 
         let secs_ago = now - e.ts;
+        for window in s.windows.iter_mut().flatten() {
+            window.add(e.ts, total);
+        }
         for (k, w) in RATE_WINDOWS.iter().enumerate() {
             if secs_ago < w * 60 {
                 s.rate[k] += total as f64 / *w as f64;
@@ -134,6 +220,9 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
 
         if age == 0 {
             s.today.add(&e.usage);
+        }
+        if age == 1 {
+            s.yesterday.add(&e.usage);
         }
         if age < 7 {
             s.week.add(&e.usage);
@@ -152,16 +241,18 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
             m.0 = m.0.saturating_add(total);
             m.1.insert(&*e.session);
 
-            let row = sessions.entry((e.tool, &*e.session)).or_insert_with(|| SessionRow {
-                tool: e.tool,
-                session: e.session.clone(),
-                project: None,
-                model: e.model.clone(),
-                first: e.ts,
-                last: e.ts,
-                usage: Usage::default(),
-                hour: [0; 12],
-            });
+            let row = sessions
+                .entry((e.tool, &*e.session))
+                .or_insert_with(|| SessionRow {
+                    tool: e.tool,
+                    session: e.session.clone(),
+                    project: None,
+                    model: e.model.clone(),
+                    first: e.ts,
+                    last: e.ts,
+                    usage: Usage::default(),
+                    hour: [0; 12],
+                });
             row.usage.add(&e.usage);
             row.first = row.first.min(e.ts);
             if e.ts >= row.last {
@@ -182,16 +273,31 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
     let sessions: Vec<SessionRow> = sessions.into_values().collect();
     for t in 0..3 {
         tools[t].sessions_range = range_sessions[t].len();
-        tools[t].live = sessions.iter().filter(|s| s.tool.idx() == t && s.live(now)).count();
+        tools[t].live = sessions
+            .iter()
+            .filter(|s| s.tool.idx() == t && s.live(now))
+            .count();
         tools[t].block = block(&mut per_tool[t], now);
+        let rate = tools[t].rate[1];
+        for window in tools[t].windows.iter_mut().flatten() {
+            window.estimate(rate, now);
+        }
     }
 
     let mut models: Vec<ModelRow> = models
         .into_iter()
-        .map(|((tool, m), (tokens, s))| ModelRow { tool, model: Arc::from(m), tokens, sessions: s.len() })
+        .map(|((tool, m), (tokens, s))| ModelRow {
+            tool,
+            model: Arc::from(m),
+            tokens,
+            sessions: s.len(),
+        })
         .collect();
     models.sort_by(|a, b| {
-        b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)).then_with(|| a.tool.idx().cmp(&b.tool.idx()))
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| a.model.cmp(&b.model))
+            .then_with(|| a.tool.idx().cmp(&b.tool.idx()))
     });
 
     Report {
@@ -204,7 +310,7 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
         models,
         sessions,
         first_ts,
-        codex_limits: c.codex_limits,
+        limits: c.limits,
         sources: c.sources,
     }
 }
@@ -227,10 +333,17 @@ fn block(events: &mut [(i64, u64)], now: i64) -> Block {
             }
         }
     }
-    let Some((start, sum)) = cur else { return Block::default() };
+    let Some((start, sum)) = cur else {
+        return Block::default();
+    };
     peak = peak.max(sum);
     let active = now < start + BLOCK_SECS;
-    Block { tokens: if active { sum } else { 0 }, start, active, peak }
+    Block {
+        tokens: if active { sum } else { 0 },
+        start,
+        active,
+        peak,
+    }
 }
 
 pub fn to_json(r: &Report) -> serde_json::Value {
@@ -239,6 +352,17 @@ pub fn to_json(r: &Report) -> serde_json::Value {
         json!({ "total": u.total(), "input": u.input, "output": u.output,
                 "cache_read": u.cache_read, "cache_write": u.cache_write })
     };
+    let window = |w: Option<WindowStats>| {
+        w.map(|w| json!({
+        "used_percent": w.used_percent, "window_minutes": w.window_minutes, "resets_at": w.resets_at,
+        "tokens": w.tokens, "remaining_tokens_estimate": w.remaining_tokens, "eta_minutes": w.eta_minutes,
+    }))
+    };
+    let limits: [Option<serde_json::Value>; 3] = std::array::from_fn(|i| {
+        r.limits[i].map(|snapshot| json!({
+        "observed_at": snapshot.ts, "primary": window(r.tools[i].windows[0]), "secondary": window(r.tools[i].windows[1]),
+    }))
+    });
     let mut tools = serde_json::Map::new();
     for t in Tool::ALL {
         let s = &r.tools[t.idx()];
@@ -247,27 +371,23 @@ pub fn to_json(r: &Report) -> serde_json::Value {
             json!({
                 "found": r.sources[t.idx()].found,
                 "files": r.sources[t.idx()].files,
-                "today": u(&s.today), "last_7_days": u(&s.week),
+                "today": u(&s.today), "yesterday": u(&s.yesterday), "last_7_days": u(&s.week),
                 "last_30_days": u(&s.month), "all_time": u(&s.all),
+                "range": u(&s.range), "sessions_in_range": s.sessions_range,
                 "live_sessions": s.live,
                 "tokens_per_minute": { "1m": s.rate[0], "5m": s.rate[1], "15m": s.rate[2] },
+                "last_60_minutes": s.minutes.as_slice(), "rate_limits": limits[t.idx()],
                 "block_5h": { "active": s.block.active, "tokens": s.block.tokens,
                               "start": s.block.start, "peak": s.block.peak },
             }),
         );
     }
-    let lim = r.codex_limits.map(|l| {
-        let w = |w: Option<RateWindow>| {
-            w.map(|w| json!({ "used_percent": w.used_percent, "window_minutes": w.window_minutes, "resets_at": w.resets_at }))
-        };
-        json!({ "observed_at": l.ts, "primary": w(l.primary), "secondary": w(l.secondary) })
-    });
     json!({
         "generated_at": r.now,
         "range_days": r.days,
         "first_event_at": r.first_ts,
         "tools": tools,
-        "codex_rate_limits": lim,
+        "codex_rate_limits": limits[Tool::Codex.idx()],
         "daily": r.daily.iter().map(|(d, v)| json!({
             "date": d.to_string(), "claude": v[0], "codex": v[1], "agy": v[2] })).collect::<Vec<_>>(),
         "models": r.models.iter().map(|m| json!({
@@ -279,6 +399,175 @@ pub fn to_json(r: &Report) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::model::Event;
+
+    fn event(tool: Tool, ts: i64, tokens: u64) -> Event {
+        Event {
+            tool,
+            ts,
+            model: Arc::from("model"),
+            session: Arc::from("session"),
+            project: None,
+            usage: Usage {
+                input: tokens,
+                ..Usage::default()
+            },
+        }
+    }
+
+    #[test]
+    fn official_windows_sum_only_their_tool_and_include_the_start() {
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 28, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let primary_end = now + 1800;
+        let secondary_end = now + 86400;
+        let primary_start = primary_end - 300 * 60;
+        let secondary_start = secondary_end - 10080 * 60;
+        let snapshot = Some(RateSnapshot {
+            ts: now - 10,
+            primary: Some(RateWindow {
+                used_percent: 50.0,
+                window_minutes: 300,
+                resets_at: Some(primary_end),
+            }),
+            secondary: Some(RateWindow {
+                used_percent: 25.0,
+                window_minutes: 10080,
+                resets_at: Some(secondary_end),
+            }),
+        });
+        let mut c = Collected {
+            limits: [snapshot, snapshot, None],
+            ..Collected::default()
+        };
+        for tool in [Tool::Claude, Tool::Codex] {
+            for (ts, tokens) in [
+                (primary_start - 1, 10),
+                (primary_start, 100),
+                (now - 10, 900),
+                (now - 300, 50),
+                (secondary_start, 2000),
+                (secondary_start - 1, 4000),
+                (now + 1, 999),
+            ] {
+                c.events.push(event(tool, ts, tokens));
+            }
+        }
+        c.events.push(event(Tool::Agy, now - 1, 9999));
+        // The selected display range must not restrict official 7d windows.
+        let r = build(&c, 1, now);
+        for tool in [Tool::Claude, Tool::Codex] {
+            let s = &r.tools[tool.idx()];
+            let primary = s.windows[0].unwrap();
+            let secondary = s.windows[1].unwrap();
+            assert_eq!(primary.tokens, Some(1050));
+            assert_eq!(secondary.tokens, Some(3060));
+            assert_eq!(primary.remaining_tokens, Some(1050.0));
+            assert_eq!(secondary.remaining_tokens, Some(9180.0));
+            assert_eq!(s.rate[1], 180.0);
+            assert_eq!(primary.eta_minutes, Some(1050.0 / 180.0));
+            assert_eq!(secondary.eta_minutes, Some(51.0));
+        }
+        assert!(r.tools[Tool::Agy.idx()].windows.iter().all(Option::is_none));
+        let json = to_json(&r);
+        assert_eq!(
+            json["tools"]["claude"]["rate_limits"]["primary"]["tokens"],
+            1050
+        );
+        assert!(json["tools"]["agy"]["rate_limits"].is_null());
+    }
+
+    #[test]
+    fn estimates_require_one_percent_and_a_rate_and_expired_windows_reset() {
+        let now = Local::now().timestamp();
+        let window = |used_percent, resets_at| RateWindow {
+            used_percent,
+            window_minutes: 300,
+            resets_at,
+        };
+        let mut c = Collected {
+            events: vec![event(Tool::Claude, now - 10, 100)],
+            limits: [
+                Some(RateSnapshot {
+                    ts: now,
+                    primary: Some(window(0.99, Some(now + 60))),
+                    secondary: Some(window(1.0, Some(now + 60))),
+                }),
+                None,
+                None,
+            ],
+            ..Collected::default()
+        };
+        let s = &build(&c, 7, now).tools[0];
+        assert_eq!(s.windows[0].unwrap().remaining_tokens, None);
+        assert_eq!(s.windows[1].unwrap().remaining_tokens, Some(9900.0));
+        assert_eq!(s.windows[1].unwrap().eta_minutes, Some(495.0));
+
+        c.limits[0].as_mut().unwrap().primary = Some(window(100.0, Some(now)));
+        c.limits[0].as_mut().unwrap().secondary = Some(window(99.0, Some(now - 1)));
+        let r = build(&c, 7, now);
+        for w in r.tools[0].windows.iter().flatten() {
+            assert_eq!(w.used_percent, 0.0);
+            assert_eq!(w.tokens, Some(0));
+            assert_eq!(w.remaining_tokens, None);
+            assert_eq!(w.eta_minutes, None);
+        }
+        assert_eq!(
+            to_json(&r)["tools"]["claude"]["rate_limits"]["primary"]["used_percent"],
+            0.0
+        );
+
+        c.limits[0].as_mut().unwrap().primary = Some(window(50.0, Some(now + 3600)));
+        c.limits[0].as_mut().unwrap().secondary = Some(window(99.0, None));
+        c.events[0].ts = now - 301;
+        let r = build(&c, 7, now);
+        assert_eq!(r.tools[0].windows[0].unwrap().remaining_tokens, Some(100.0));
+        assert_eq!(r.tools[0].windows[0].unwrap().eta_minutes, None);
+        assert_eq!(r.tools[0].windows[1].unwrap().tokens, None);
+        assert_eq!(r.tools[0].windows[1].unwrap().remaining_tokens, None);
+    }
+
+    #[test]
+    fn minute_series_covers_the_entire_hour_and_yesterday_is_a_local_day() {
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 28, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let mut c = Collected::default();
+        for tool in Tool::ALL {
+            for (ago, tokens) in [
+                (0, 1),
+                (59, 2),
+                (60, 4),
+                (3599, 8),
+                (3600, 16),
+                (86400, 32),
+                (-1, 64),
+            ] {
+                c.events.push(event(tool, now - ago, tokens));
+            }
+        }
+        let r = build(&c, 7, now);
+        for s in &r.tools {
+            assert_eq!(s.minutes.len(), 60);
+            assert_eq!(s.minutes[59], 3);
+            assert_eq!(s.minutes[58], 4);
+            assert_eq!(s.minutes[0], 8);
+            assert_eq!(s.minutes.iter().sum::<u64>(), 15);
+            assert_eq!(s.today.total(), 31);
+            assert_eq!(s.yesterday.total(), 32);
+        }
+        assert_eq!(
+            to_json(&r)["tools"]["codex"]["last_60_minutes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            60
+        );
+    }
 
     #[test]
     fn future_events_do_not_replace_the_current_block() {
@@ -308,7 +597,10 @@ mod tests {
             model: Arc::from("m"),
             session: Arc::from(session),
             project: Some(Arc::from("p")),
-            usage: Usage { input: tokens, ..Usage::default() },
+            usage: Usage {
+                input: tokens,
+                ..Usage::default()
+            },
         };
         let c = Collected {
             events: vec![ev(10, 600, "a"), ev(200, 1500, "a"), ev(3000, 50, "b")],
