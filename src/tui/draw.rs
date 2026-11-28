@@ -1110,8 +1110,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    const NOW: i64 = 1_800_000_000;
+
     fn app_with_data(n: usize) -> App {
-        let now = Local::now().timestamp();
+        app_with_data_at(n, NOW)
+    }
+
+    fn app_with_data_at(n: usize, now: i64) -> App {
         let events = (0..n)
             .flat_map(|i| {
                 Tool::ALL.map(|tool| Event {
@@ -1160,7 +1165,7 @@ mod tests {
             }; 3],
             ..Collected::default()
         });
-        app.rebuild();
+        app.rebuild_at(now);
         app
     }
 
@@ -1283,7 +1288,7 @@ mod tests {
         data.limits[2] = data.limits[0];
         data.agy_third_party_limits = data.limits[1];
         data.agy_quota_status = crate::model::AgyQuotaStatus::Ready;
-        app.rebuild();
+        app.rebuild_at(NOW);
         let text = render(&mut app, 140, 45);
         assert!(
             text.contains("Claude/GPT in agy · 5h 16% · wk 50% left"),
@@ -1303,7 +1308,7 @@ mod tests {
             ),
         ] {
             state.apply(app.data.as_mut().unwrap());
-            app.rebuild();
+            app.rebuild_at(NOW);
             assert!(render(&mut app, 140, 45).contains(note));
         }
     }
@@ -1314,7 +1319,7 @@ mod tests {
         for event in &mut app.data.as_mut().unwrap().events {
             event.ts -= 90;
         }
-        app.rebuild();
+        app.rebuild_at(NOW);
         let stats = &app.report.as_ref().unwrap().tools[0];
         assert_eq!(stats.rate[0], 0.0);
         assert!(stats.rate[1] > 0.0);
@@ -1490,6 +1495,37 @@ mod tests {
         assert!(titles[0].1.contains("Claude"));
         assert!(titles[1].1.contains("Codex"));
         assert!(titles[2].1.contains("agy"));
+    }
+
+    #[test]
+    fn reset_labels_follow_explicit_time_across_minute_hour_and_day_boundaries() {
+        for (hour, minute) in [(12, 0), (12, 59), (23, 59)] {
+            let now = Local
+                .with_ymd_and_hms(2026, 11, 29, hour, minute, 59)
+                .single()
+                .unwrap()
+                .timestamp();
+            let mut app = app_with_data_at(3, now);
+            for (width, before, after) in [
+                (80, "↻1h10m", "↻1h09m"),
+                (
+                    140,
+                    "tokens left · resets 1h10m",
+                    "tokens left · resets 1h09m",
+                ),
+            ] {
+                app.rebuild_at(now);
+                assert_eq!(app.report.as_ref().unwrap().now, now);
+                let original = render(&mut app, width, 45);
+                assert!(original.contains(before), "{original}");
+                app.rebuild_at(now + 1);
+                let advanced = render(&mut app, width, 45);
+                assert!(advanced.contains(after), "{advanced}");
+                assert!(!advanced.contains(before), "{advanced}");
+                app.rebuild_at(now);
+                assert_eq!(render(&mut app, width, 45), original);
+            }
+        }
     }
 
     #[test]

@@ -145,8 +145,12 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        self.rebuild_at(chrono::Local::now().timestamp());
+    }
+
+    fn rebuild_at(&mut self, now: i64) {
         let Some(data) = &self.data else { return };
-        let mut r = stats::build(data, self.days, chrono::Local::now().timestamp());
+        let mut r = stats::build(data, self.days, now);
         r.sessions.sort_by(|a, b| {
             let order = match self.sort {
                 Sort::Recent => b.last.cmp(&a.last),
