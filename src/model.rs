@@ -1,5 +1,7 @@
 //! Shared data model: every source is normalised into `Event`s.
 
+use std::sync::Arc;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tool {
     Claude,
@@ -66,8 +68,10 @@ pub struct Event {
     pub tool: Tool,
     /// Unix seconds.
     pub ts: i64,
-    pub model: String,
-    pub session: String,
+    pub model: Arc<str>,
+    pub session: Arc<str>,
+    /// Working directory name the session ran in, when the log records it.
+    pub project: Option<Arc<str>>,
     pub usage: Usage,
 }
 
@@ -92,6 +96,7 @@ pub struct SourceInfo {
     pub files: usize,
 }
 
+#[derive(Default)]
 pub struct Collected {
     pub events: Vec<Event>,
     pub codex_limits: Option<RateSnapshot>,
@@ -109,6 +114,12 @@ pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Last path component of a working directory, used as the project name.
+pub fn project_name(cwd: &str) -> Option<Arc<str>> {
+    let name = cwd.trim_end_matches('/').rsplit('/').next()?;
+    (!name.is_empty()).then(|| Arc::from(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +131,11 @@ mod tests {
         assert_eq!(usage.cache(), u64::MAX);
         usage.add(&Usage { input: 1, output: u64::MAX, cache_read: 1, cache_write: u64::MAX });
         assert_eq!([usage.input, usage.output, usage.cache_read, usage.cache_write], [u64::MAX; 4]);
+    }
+
+    #[test]
+    fn project_name_is_the_last_component() {
+        assert_eq!(project_name("/Users/a/ projects/tokendex/").as_deref(), Some("tokendex"));
+        assert_eq!(project_name("/"), None);
     }
 }

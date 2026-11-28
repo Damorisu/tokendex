@@ -1,0 +1,318 @@
+//! htop-style live dashboard: a background thread rescans the logs, the UI thread
+//! redraws every tick and handles keys.
+
+mod draw;
+mod theme;
+
+use crate::model::{Collected, Tool};
+use crate::scan::Scanner;
+use crate::stats::{self, Report};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::widgets::TableState;
+use ratatui::DefaultTerminal;
+use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+pub const RANGES: [usize; 5] = [7, 14, 30, 60, 90];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Sessions,
+    Models,
+    Activity,
+}
+
+impl View {
+    pub const ALL: [View; 3] = [View::Sessions, View::Models, View::Activity];
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Sessions => "Sessions",
+            View::Models => "Models",
+            View::Activity => "Activity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    Recent,
+    Tokens,
+    LastHour,
+}
+
+impl Sort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sort::Recent => "last active",
+            Sort::Tokens => "tokens",
+            Sort::LastHour => "last hour",
+        }
+    }
+    fn next(self) -> Sort {
+        match self {
+            Sort::Recent => Sort::Tokens,
+            Sort::Tokens => Sort::LastHour,
+            Sort::LastHour => Sort::Recent,
+        }
+    }
+}
+
+pub struct Opts {
+    pub refresh: Duration,
+    pub days: usize,
+}
+
+enum Msg {
+    /// New data, and how long the scan took.
+    Data(Arc<Collected>, Duration),
+    /// A scan found nothing new.
+    Checked(Duration),
+}
+
+pub struct App {
+    data: Option<Arc<Collected>>,
+    pub report: Option<Report>,
+    pub view: View,
+    pub sort: Sort,
+    pub filter: Option<Tool>,
+    pub days: usize,
+    pub table: TableState,
+    pub help: bool,
+    pub checked_at: Option<Instant>,
+    pub changed_at: Option<Instant>,
+    pub scan_time: Duration,
+    pub refresh: Duration,
+    quit: bool,
+}
+
+impl App {
+    pub fn new(opts: &Opts) -> Self {
+        App {
+            data: None,
+            report: None,
+            view: View::Sessions,
+            sort: Sort::Recent,
+            filter: None,
+            days: opts.days,
+            table: TableState::default().with_selected(Some(0)),
+            help: false,
+            checked_at: None,
+            changed_at: None,
+            scan_time: Duration::ZERO,
+            refresh: opts.refresh,
+            quit: false,
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let Some(data) = &self.data else { return };
+        let mut r = stats::build(data, self.days, chrono::Local::now().timestamp());
+        match self.sort {
+            Sort::Recent => r.sessions.sort_by(|a, b| b.last.cmp(&a.last)),
+            Sort::Tokens => r.sessions.sort_by(|a, b| b.usage.total().cmp(&a.usage.total())),
+            Sort::LastHour => r.sessions.sort_by(|a, b| {
+                b.last_hour().cmp(&a.last_hour()).then_with(|| b.last.cmp(&a.last))
+            }),
+        }
+        self.report = Some(r);
+        self.clamp_selection();
+    }
+
+    /// Rows of the current view, after the tool filter.
+    pub fn row_count(&self) -> usize {
+        let Some(r) = &self.report else { return 0 };
+        let keep = |t: Tool| self.filter.is_none_or(|f| f == t);
+        match self.view {
+            View::Sessions => r.sessions.iter().filter(|s| keep(s.tool)).count(),
+            View::Models => r.models.iter().filter(|m| keep(m.tool)).count(),
+            View::Activity => 0,
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        let n = self.row_count();
+        let sel = self.table.selected().unwrap_or(0);
+        self.table.select(if n == 0 { None } else { Some(sel.min(n - 1)) });
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let n = self.row_count();
+        if n == 0 {
+            return;
+        }
+        let cur = self.table.selected().unwrap_or(0) as isize;
+        self.table.select(Some((cur + delta).clamp(0, n as isize - 1) as usize));
+    }
+
+    fn set_view(&mut self, v: View) {
+        if self.view != v {
+            self.view = v;
+            self.table = TableState::default().with_selected(Some(0));
+            self.clamp_selection();
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, wake: &Sender<()>) {
+        if self.help {
+            self.help = false;
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') | KeyCode::F(10) => self.quit = true,
+            KeyCode::F(1) | KeyCode::Char('?') | KeyCode::Char('h') => self.help = true,
+            KeyCode::F(2) | KeyCode::Char(']') => self.step_range(1),
+            KeyCode::Char('[') => self.step_range(-1),
+            KeyCode::F(3) | KeyCode::Char('t') => {
+                self.filter = match self.filter {
+                    None => Some(Tool::Claude),
+                    Some(Tool::Claude) => Some(Tool::Codex),
+                    Some(Tool::Codex) => Some(Tool::Agy),
+                    Some(Tool::Agy) => None,
+                };
+                self.table.select(Some(0));
+                self.clamp_selection();
+            }
+            KeyCode::F(4) | KeyCode::Tab => {
+                let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+                self.set_view(View::ALL[(i + 1) % View::ALL.len()]);
+            }
+            KeyCode::BackTab => {
+                let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+                self.set_view(View::ALL[(i + View::ALL.len() - 1) % View::ALL.len()]);
+            }
+            KeyCode::Char('1') => self.set_view(View::Sessions),
+            KeyCode::Char('2') => self.set_view(View::Models),
+            KeyCode::Char('3') => self.set_view(View::Activity),
+            KeyCode::F(5) | KeyCode::Char('r') => {
+                let _ = wake.send(());
+            }
+            KeyCode::F(6) | KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.rebuild();
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home | KeyCode::Char('g') => self.move_selection(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX / 2),
+            _ => {}
+        }
+    }
+
+    fn step_range(&mut self, d: isize) {
+        let i = RANGES.iter().position(|r| *r >= self.days).unwrap_or(1) as isize;
+        self.days = RANGES[(i + d).clamp(0, RANGES.len() as isize - 1) as usize];
+        self.rebuild();
+    }
+}
+
+fn spawn_worker(refresh: Duration) -> (Receiver<Msg>, Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut scanner = Scanner::default();
+        let mut first = true;
+        loop {
+            let t = Instant::now();
+            let changed = scanner.refresh();
+            let msg = if changed || first {
+                Msg::Data(Arc::new(scanner.collect()), t.elapsed())
+            } else {
+                Msg::Checked(t.elapsed())
+            };
+            first = false;
+            if tx.send(msg).is_err() {
+                return;
+            }
+            match wake_rx.recv_timeout(refresh) {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+    (rx, wake_tx)
+}
+
+/// Render a single frame as plain text (like `top -b`), for scripts and checks.
+pub fn once(opts: &Opts, width: u16, height: u16) -> String {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    let mut scanner = Scanner::default();
+    let t = Instant::now();
+    scanner.refresh();
+    let mut app = App::new(opts);
+    app.data = Some(Arc::new(scanner.collect()));
+    app.scan_time = t.elapsed();
+    app.changed_at = Some(Instant::now());
+    app.rebuild();
+    let mut term = match Terminal::new(TestBackend::new(width, height)) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    let _ = term.draw(|f| draw::draw(f, &mut app));
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        let mut line = String::new();
+        let mut skip = 0;
+        for x in 0..buf.area.width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let sym = buf[(x, y)].symbol();
+            skip = unicode_width::UnicodeWidthStr::width(sym).saturating_sub(1);
+            line.push_str(sym);
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+pub fn run(opts: Opts) -> io::Result<()> {
+    let (rx, wake) = spawn_worker(opts.refresh);
+    let mut app = App::new(&opts);
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app, &rx, &wake);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>, wake: &Sender<()>) -> io::Result<()> {
+    let mut built = Instant::now();
+    while !app.quit {
+        let mut fresh = false;
+        while let Ok(msg) = rx.try_recv() {
+            let now = Instant::now();
+            match msg {
+                Msg::Data(data, took) => {
+                    app.data = Some(data);
+                    app.scan_time = took;
+                    app.changed_at = Some(now);
+                    fresh = true;
+                }
+                Msg::Checked(took) => app.scan_time = took,
+            }
+            app.checked_at = Some(now);
+        }
+        // Rebuild on new data, and every second so "ago", rates and windows tick.
+        if fresh || built.elapsed() >= Duration::from_secs(1) {
+            app.rebuild();
+            built = Instant::now();
+        }
+        terminal.draw(|f| draw::draw(f, app))?;
+        if event::poll(Duration::from_millis(200))?
+            && let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+        {
+            app.key(k, wake);
+        }
+    }
+    Ok(())
+}

@@ -2,15 +2,15 @@
 //!
 //! A message is streamed as several lines that repeat the same usage, and resumed
 //! sessions copy old lines into a new file, so events are de-duplicated globally by
-//! `message.id + requestId`.
+//! `message.id + requestId` when the files are merged.
 
-use super::{home, read_text};
-use crate::model::{Event, SourceInfo, Tool, Usage, contains, parse_ts};
-use rayon::prelude::*;
+use super::{home, read_new_lines};
+use crate::model::{Event, Tool, Usage, contains, parse_ts, project_name};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 #[derive(Deserialize)]
@@ -22,6 +22,7 @@ struct Line {
     request_id: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    cwd: Option<String>,
     message: Option<Msg>,
 }
 
@@ -40,34 +41,60 @@ struct U {
     cache_read_input_tokens: Option<u64>,
 }
 
-fn roots() -> Vec<PathBuf> {
-    if let Ok(v) = std::env::var("CLAUDE_CONFIG_DIR") {
-        return v
-            .split(',')
+pub fn roots() -> Vec<PathBuf> {
+    let roots: Vec<PathBuf> = if let Ok(v) = std::env::var("CLAUDE_CONFIG_DIR") {
+        v.split(',')
             .filter(|s| !s.trim().is_empty())
             .map(|s| PathBuf::from(s.trim()).join("projects"))
-            .collect();
-    }
-    let h = home();
-    vec![h.join(".claude/projects"), h.join(".config/claude/projects")]
+            .collect()
+    } else {
+        let h = home();
+        vec![h.join(".claude/projects"), h.join(".config/claude/projects")]
+    };
+    roots.into_iter().filter(|r| r.is_dir()).collect()
 }
 
-pub fn collect() -> (Vec<Event>, SourceInfo) {
-    let roots: Vec<PathBuf> = roots().into_iter().filter(|r| r.is_dir()).collect();
-    let files: Vec<PathBuf> = roots
+pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
         .iter()
         .flat_map(|r| WalkDir::new(r).into_iter().filter_map(Result::ok))
         .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "jsonl"))
         .map(|e| e.into_path())
-        .collect();
+        .collect()
+}
 
-    let per_file: Vec<Vec<(String, Event)>> = files.par_iter().map(|p| parse_file(p)).collect();
+/// One transcript file, read incrementally as it grows.
+pub struct ClaudeFile {
+    offset: u64,
+    fallback_session: Arc<str>,
+    /// (dedupe key, event); an empty key means "never de-duplicate".
+    pub events: Vec<(String, Event)>,
+}
 
-    let mut unique: HashMap<String, Event> = HashMap::new();
+impl ClaudeFile {
+    pub fn new(p: &Path) -> Self {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        ClaudeFile { offset: 0, fallback_session: Arc::from(stem), events: Vec::new() }
+    }
+
+    pub fn update(&mut self, p: &Path, len: u64) {
+        if len < self.offset {
+            *self = ClaudeFile::new(p);
+        }
+        if let Some((text, offset)) = read_new_lines(p, self.offset) {
+            parse_lines(&text, &self.fallback_session, &mut self.events);
+            self.offset = offset;
+        }
+    }
+}
+
+/// Merge every file's events, keeping one copy of each streamed message.
+pub fn merge<'a>(files: impl Iterator<Item = &'a ClaudeFile>) -> Vec<Event> {
+    let mut unique: HashMap<&str, &Event> = HashMap::new();
     let mut events = Vec::new();
-    for (key, ev) in per_file.into_iter().flatten() {
+    for (key, ev) in files.flat_map(|f| f.events.iter()) {
         if key.is_empty() {
-            events.push(ev);
+            events.push(ev.clone());
             continue;
         }
         match unique.entry(key) {
@@ -81,18 +108,11 @@ pub fn collect() -> (Vec<Event>, SourceInfo) {
             }
         }
     }
-    events.extend(unique.into_values());
-    let info = SourceInfo { found: !roots.is_empty(), files: files.len() };
-    (events, info)
+    events.extend(unique.into_values().cloned());
+    events
 }
 
-fn parse_file(p: &Path) -> Vec<(String, Event)> {
-    let Some(text) = read_text(p) else { return Vec::new() };
-    let fallback_session = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut out = Vec::new();
+fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, Event)>) {
     for line in text.lines() {
         let b = line.as_bytes();
         if !contains(b, b"\"usage\"") || !contains(b, b"\"assistant\"") {
@@ -123,8 +143,17 @@ fn parse_file(p: &Path) -> Vec<(String, Event)> {
             (Some(id), None) => id.clone(),
             _ => String::new(),
         };
-        let session = l.session_id.unwrap_or_else(|| fallback_session.clone());
-        out.push((key, Event { tool: Tool::Claude, ts, model, session, usage }));
+        let session = l.session_id.map(Arc::from).unwrap_or_else(|| fallback_session.clone());
+        out.push((
+            key,
+            Event {
+                tool: Tool::Claude,
+                ts,
+                model: Arc::from(model),
+                session,
+                project: l.cwd.as_deref().and_then(project_name),
+                usage,
+            },
+        ));
     }
-    out
 }

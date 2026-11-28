@@ -1,15 +1,15 @@
-//! Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (+ archived `.jsonl.zst`).
+//! Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (+ older `.jsonl.zst`).
 //!
 //! `token_count` events carry a cumulative `total_token_usage` per session; usage per
 //! turn is the delta between consecutive totals, which is immune to repeated events.
 //! The same events carry the real plan limits (5h + weekly) in `rate_limits`.
 
-use super::{home, read_text};
-use crate::model::{Event, RateSnapshot, RateWindow, SourceInfo, Tool, Usage, contains, parse_ts};
-use rayon::prelude::*;
+use super::{home, lossy, read_new_lines};
+use crate::model::{Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 #[derive(Deserialize)]
@@ -25,6 +25,7 @@ struct Payload {
     #[serde(rename = "type")]
     kind: Option<String>,
     id: Option<String>,
+    cwd: Option<String>,
     model: Option<String>,
     info: Option<Info>,
     rate_limits: Option<Limits>,
@@ -100,21 +101,18 @@ impl Win {
     }
 }
 
-struct FileOut {
-    events: Vec<(String, Event)>,
-    limits: Option<RateSnapshot>,
-}
-
-fn roots() -> Vec<PathBuf> {
+pub fn roots() -> Vec<PathBuf> {
     let base = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".codex"));
-    vec![base.join("sessions"), base.join("archived_sessions")]
+    [base.join("sessions"), base.join("archived_sessions")]
+        .into_iter()
+        .filter(|r| r.is_dir())
+        .collect()
 }
 
-pub fn collect() -> (Vec<Event>, SourceInfo, Option<RateSnapshot>) {
-    let roots: Vec<PathBuf> = roots().into_iter().filter(|r| r.is_dir()).collect();
-    let mut files: Vec<PathBuf> = roots
+pub fn files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
         .iter()
         .flat_map(|r| WalkDir::new(r).into_iter().filter_map(Result::ok))
         .filter(|e| {
@@ -122,111 +120,156 @@ pub fn collect() -> (Vec<Event>, SourceInfo, Option<RateSnapshot>) {
             e.file_type().is_file() && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
         })
         .map(|e| e.into_path())
-        .collect();
-    files.sort();
+        .collect()
+}
 
-    let outs: Vec<FileOut> = files.par_iter().map(|p| parse_file(p)).collect();
+/// One rollout file. Plain files are followed as they grow; `.zst` files are
+/// finished sessions and are decoded once.
+pub struct CodexFile {
+    offset: u64,
+    session: Arc<str>,
+    project: Option<Arc<str>>,
+    model: Arc<str>,
+    prev: Option<Tok>,
+    /// (dedupe key, event)
+    pub events: Vec<(String, Event)>,
+    pub limits: Option<RateSnapshot>,
+}
 
-    // Forked sessions copy earlier events into a new file: keep the first copy only.
+impl CodexFile {
+    pub fn new(p: &Path) -> Self {
+        let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        CodexFile {
+            offset: 0,
+            session: Arc::from(name),
+            project: None,
+            model: Arc::from("unknown"),
+            prev: None,
+            events: Vec::new(),
+            limits: None,
+        }
+    }
+
+    pub fn update(&mut self, p: &Path, len: u64) {
+        if p.extension().is_some_and(|x| x == "zst") {
+            *self = CodexFile::new(p);
+            let decoded = std::fs::File::open(p).ok().and_then(|f| zstd::stream::decode_all(f).ok());
+            if let Some(bytes) = decoded {
+                self.parse_lines(&lossy(bytes));
+            }
+            return;
+        }
+        if len < self.offset {
+            *self = CodexFile::new(p);
+        }
+        if let Some((text, offset)) = read_new_lines(p, self.offset) {
+            self.parse_lines(&text);
+            self.offset = offset;
+        }
+    }
+
+    fn parse_lines(&mut self, text: &str) {
+        for line in text.lines() {
+            let b = line.as_bytes();
+            let head = &b[..b.len().min(200)];
+            if !contains(head, b"\"token_count\"")
+                && !contains(head, b"\"turn_context\"")
+                && !contains(head, b"\"session_meta\"")
+            {
+                continue;
+            }
+            let Ok(l) = serde_json::from_str::<Line>(line) else { continue };
+            let Some(pl) = l.payload else { continue };
+            match l.kind.as_deref() {
+                Some("session_meta") => {
+                    if let Some(id) = pl.id {
+                        self.session = Arc::from(id);
+                    }
+                    if let Some(cwd) = pl.cwd {
+                        self.project = project_name(&cwd);
+                    }
+                }
+                Some("turn_context") => {
+                    if let Some(m) = pl.model {
+                        self.model = Arc::from(m);
+                    }
+                    if self.project.is_none()
+                        && let Some(cwd) = pl.cwd
+                    {
+                        self.project = project_name(&cwd);
+                    }
+                }
+                Some("event_msg") if pl.kind.as_deref() == Some("token_count") => {
+                    let Some(ts_str) = l.timestamp else { continue };
+                    let Some(ts) = parse_ts(&ts_str) else { continue };
+                    if let Some(rl) = &pl.rate_limits {
+                        self.note_limits(rl, ts);
+                    }
+                    let Some(info) = pl.info else { continue };
+                    let delta = match (info.total_token_usage, self.prev) {
+                        (Some(cur), Some(p)) if cur.total() >= p.total() => cur.minus(&p),
+                        (Some(cur), None) => cur,
+                        _ => info.last_token_usage.unwrap_or_default(),
+                    };
+                    let key_total = info.total_token_usage.map(|t| t.total()).unwrap_or(0);
+                    if info.total_token_usage.is_some() {
+                        self.prev = info.total_token_usage;
+                    }
+                    let usage = delta.usage();
+                    if usage.total() == 0 {
+                        continue;
+                    }
+                    self.events.push((
+                        format!("{ts_str}:{key_total}:{}", delta.total()),
+                        Event {
+                            tool: Tool::Codex,
+                            ts,
+                            model: self.model.clone(),
+                            session: self.session.clone(),
+                            project: self.project.clone(),
+                            usage,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn note_limits(&mut self, rl: &Limits, ts: i64) {
+        if rl.limit_id.as_deref().is_some_and(|id| id != "codex") {
+            return;
+        }
+        let snap = RateSnapshot {
+            ts,
+            primary: rl.primary.as_ref().and_then(|w| w.to_window(ts)),
+            secondary: rl.secondary.as_ref().and_then(|w| w.to_window(ts)),
+        };
+        if snap.primary.is_some() && self.limits.is_none_or(|c| ts >= c.ts) {
+            self.limits = Some(snap);
+        }
+    }
+}
+
+/// Merge files: forked sessions copy earlier events, so keep the first copy only.
+/// Files must be visited in path order so the original session wins.
+pub fn merge<'a>(files: impl Iterator<Item = &'a CodexFile>) -> (Vec<Event>, Option<RateSnapshot>) {
     let mut seen = HashSet::new();
     let mut events = Vec::new();
     let mut limits: Option<RateSnapshot> = None;
-    for out in outs {
-        if let Some(l) = out.limits
+    for f in files {
+        if let Some(l) = f.limits
             && limits.is_none_or(|cur| l.ts > cur.ts)
         {
             limits = Some(l);
         }
-        for (key, ev) in out.events {
-            if seen.insert(key) {
-                events.push(ev);
+        for (key, ev) in &f.events {
+            if seen.insert(key.as_str()) {
+                events.push(ev.clone());
             }
         }
     }
-    let info = SourceInfo { found: !roots.is_empty(), files: files.len() };
-    (events, info, limits)
-}
-
-fn load(p: &Path) -> Option<String> {
-    if p.extension().is_some_and(|x| x == "zst") {
-        let f = std::fs::File::open(p).ok()?;
-        let bytes = zstd::stream::decode_all(f).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        read_text(p)
-    }
-}
-
-fn parse_file(p: &Path) -> FileOut {
-    let mut out = FileOut { events: Vec::new(), limits: None };
-    let Some(text) = load(p) else { return out };
-    let mut session = p
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut model = String::from("unknown");
-    let mut prev: Option<Tok> = None;
-
-    for line in text.lines() {
-        let b = line.as_bytes();
-        let head = &b[..b.len().min(200)];
-        let is_tok = contains(head, b"\"token_count\"");
-        if !is_tok && !contains(head, b"\"turn_context\"") && !contains(head, b"\"session_meta\"") {
-            continue;
-        }
-        let Ok(l) = serde_json::from_str::<Line>(line) else { continue };
-        let Some(pl) = l.payload else { continue };
-        match l.kind.as_deref() {
-            Some("session_meta") => {
-                if let Some(id) = pl.id {
-                    session = id;
-                }
-            }
-            Some("turn_context") => {
-                if let Some(m) = pl.model {
-                    model = m;
-                }
-            }
-            Some("event_msg") if pl.kind.as_deref() == Some("token_count") => {
-                let Some(ts_str) = l.timestamp else { continue };
-                let Some(ts) = parse_ts(&ts_str) else { continue };
-
-                if let Some(rl) = &pl.rate_limits
-                    && rl.limit_id.as_deref().is_none_or(|id| id == "codex")
-                {
-                    let snap = RateSnapshot {
-                        ts,
-                        primary: rl.primary.as_ref().and_then(|w| w.to_window(ts)),
-                        secondary: rl.secondary.as_ref().and_then(|w| w.to_window(ts)),
-                    };
-                    if snap.primary.is_some() && out.limits.is_none_or(|c| ts >= c.ts) {
-                        out.limits = Some(snap);
-                    }
-                }
-
-                let Some(info) = pl.info else { continue };
-                let delta = match (info.total_token_usage, prev) {
-                    (Some(cur), Some(p)) if cur.total() >= p.total() => cur.minus(&p),
-                    (Some(cur), None) => cur,
-                    _ => info.last_token_usage.unwrap_or_default(),
-                };
-                let key_total = info.total_token_usage.map(|t| t.total()).unwrap_or(0);
-                if info.total_token_usage.is_some() {
-                    prev = info.total_token_usage;
-                }
-                let usage = delta.usage();
-                if usage.total() == 0 {
-                    continue;
-                }
-                out.events.push((
-                    format!("{ts_str}:{key_total}:{}", delta.total()),
-                    Event { tool: Tool::Codex, ts, model: model.clone(), session: session.clone(), usage },
-                ));
-            }
-            _ => {}
-        }
-    }
-    out
+    (events, limits)
 }
 
 #[cfg(test)]
@@ -253,5 +296,17 @@ mod tests {
         assert_eq!(window.to_window(1).unwrap().resets_at, Some(42));
         window.resets_at = None;
         assert_eq!(window.to_window(1).unwrap().resets_at, None);
+    }
+
+    #[test]
+    fn appended_turns_continue_the_cumulative_delta() {
+        let line = |ts: &str, total: u64| {
+            format!(r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{total},"output_tokens":0,"total_tokens":{total}}}}}}}}}"#)
+        };
+        let mut f = CodexFile::new(Path::new("x.jsonl"));
+        f.parse_lines(&line("2026-01-01T00:00:00Z", 100));
+        f.parse_lines(&line("2026-01-01T00:01:00Z", 250));
+        let totals: Vec<u64> = f.events.iter().map(|(_, e)| e.usage.total()).collect();
+        assert_eq!(totals, [100, 150]);
     }
 }
