@@ -1,16 +1,17 @@
 # tokendex
 
-A live terminal dashboard for token usage and remaining plan limits across Claude Code, Codex CLI, and Antigravity (`agy`).
+A live terminal dashboard for token usage, remaining plan limits, and API list-price equivalent cost (KRW) across Claude Code, Codex CLI, and Antigravity (`agy`).
 
 ![tokendex dashboard](docs/images/dashboard-140x45.png)
 
 ## Features
 
-- **Totals header**: Today's combined tokens, per-tool split, 7d / 30d / yesterday totals, 5-minute burn rate, live session count, and the first limit projected to run out.
-- **Allowance cards**: Remaining 5-hour and weekly limits (`% left`), estimated remaining tokens, reset countdowns, 5-minute burn rate, exhaustion ETA, and low-limit alerts (`agy` also shows its `3p` Claude/GPT allowance).
+- **Totals header**: Today's combined tokens and one combined API list-price equivalent total in KRW, per-tool token split, 7d / 30d / yesterday token totals, 5-minute burn rate, live session count, and the first limit projected to run out.
+- **Allowance cards**: Remaining 5-hour and weekly limits (`% left`), estimated remaining tokens, reset countdowns, 5-minute burn rate, exhaustion ETA, low-limit alerts (`agy` also shows its `3p` Claude/GPT allowance).
 - **60-minute live chart**: Stacked per-tool usage at 1 minute per column.
 - **Analytics grid**: Daily totals (`7`–`90` days), today's input/output/cache composition, 7-day × 24-hour activity heatmap, and top models.
-- **Sessions view (`Tab`)**: Filter by tool, sort by last active / tokens / last hour, and inspect project, model, token split, and 1-hour sparkline.
+- **Sessions view (`Tab`)**: Filter by tool, sort by last active / tokens / last hour, and inspect project, model, token split and 1-hour sparkline.
+- **API list-price cost (KRW)**: Sums all models across all three tools using per-model API list prices (input, output, cache read/write, long-prompt tiers, and date-effective price changes), converted to KRW at a fixed rate. Not a subscription bill; unpriced tokens remain in JSON as `unpriced_tokens`.
 
 ## Install
 
@@ -36,6 +37,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 | `--screenshot <FILE.svg>` | Save one frame as SVG and exit |
 | `--size <WxH>` | Frame size for `--once` / `--screenshot` (`1x1`–`400x200`; falls back to `COLUMNS`/`LINES`, terminal size, or `120x40`) |
 | `--view <dashboard\|sessions>` | Initial live view or frame view (default `dashboard`) |
+| `--krw-rate <KRW>` | KRW per USD exchange rate (`100`–`10000`, default `1335.4`; also `TOKENDEX_USD_KRW`, option takes precedence) |
 | `--no-agy-quota` | Disable `agy /usage` polling (also `TOKENDEX_NO_AGY_QUOTA=1`) |
 | `-h, --help` / `-V, --version` | Show help or version |
 
@@ -63,6 +65,7 @@ flowchart LR
     AG["agy conversations + /usage"] --> SC
     SC --> ST["Stats Aggregator"]
     DM["--demo"] --> ST
+    PR["Price table"] --> ST
     ST --> TUI["Live TUI"]
     ST --> OUT["--once / --json / --screenshot"]
 ```
