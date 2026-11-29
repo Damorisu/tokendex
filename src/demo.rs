@@ -44,6 +44,7 @@ fn usage(tool: Tool, tokens: u64) -> Usage {
         input,
         output,
         cache_write,
+        cache_write_1h: cache_write / 3,
         cache_read: tokens - input - output - cache_write,
     }
 }
@@ -51,6 +52,7 @@ fn usage(tool: Tool, tokens: u64) -> Usage {
 fn recent_event(tool: Tool, ts: i64, tokens: u64) -> Event {
     Event {
         tool,
+        fast: false,
         ts,
         model: Arc::from(MODELS[tool.idx()][0]),
         session: Arc::from(["demo-claude-live", "demo-codex-live", "demo-agy-recent"][tool.idx()]),
@@ -121,6 +123,7 @@ pub fn collect(now: i64) -> Collected {
                         / 10_000_000;
                 events.push(Event {
                     tool,
+                    fast: false,
                     ts,
                     model: Arc::from(MODELS[tool.idx()][identity % 2]),
                     session: Arc::from(format!("demo-{}-{date}-{block}", tool.key())),
@@ -266,6 +269,8 @@ mod tests {
         }
         assert!(hourly[10..23].iter().sum::<u64>() > hourly[..7].iter().sum::<u64>() * 4);
         assert_eq!(report.models.len(), 6);
+        assert!(report.models.iter().all(|m| m.cost_usd.is_some()));
+        assert!(data.events.iter().any(|e| e.usage.cache_write_1h > 0));
         assert_eq!(
             data.events
                 .iter()

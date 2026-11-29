@@ -86,7 +86,14 @@ mod tests {
 
     #[test]
     fn rejects_invalid_fields_and_truncated_values() {
-        for data in [&[0, 0][..], &[0x80, 0x80, 0x80, 0x80, 0x10, 0], &[10, 2, 1], &[9, 1], &[13, 1], &[8, 0x80]] {
+        for data in [
+            &[0, 0][..],
+            &[0x80, 0x80, 0x80, 0x80, 0x10, 0],
+            &[10, 2, 1],
+            &[9, 1],
+            &[13, 1],
+            &[8, 0x80],
+        ] {
             assert!(fields(data).is_none(), "accepted {data:?}");
         }
         assert!(fields(&[10, 0]).is_some());

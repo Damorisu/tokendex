@@ -22,6 +22,19 @@ pub fn human_f(n: f64) -> String {
     human(n.max(0.0).round() as u64)
 }
 
+pub fn krw(usd: f64, rate: f64) -> String {
+    let rounded = format!("{:.1}", (usd * rate).max(0.0));
+    let (raw, fraction) = rounded.split_once('.').unwrap();
+    let mut result = String::from("₩ ");
+    for (i, c) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    format!("{result}.{fraction}")
+}
+
 pub fn dur(secs: i64) -> String {
     if secs <= 0 {
         return "now".into();
@@ -86,6 +99,23 @@ pub fn ellipsize(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn won_uses_grouping_and_one_decimal() {
+        for (value, expected) in [
+            (0.0, "₩ 0.0"),
+            (999.9, "₩ 999.9"),
+            (1335.4, "₩ 1,335.4"),
+            (1234567.8, "₩ 1,234,567.8"),
+            (999.94, "₩ 999.9"),
+            (999.96, "₩ 1,000.0"),
+            (0.04, "₩ 0.0"),
+            (0.06, "₩ 0.1"),
+        ] {
+            assert_eq!(krw(value, 1.0), expected);
+        }
+        assert_eq!(krw(1.0, 1335.4), "₩ 1,335.4");
+    }
 
     #[test]
     fn human_keeps_three_significant_digits() {

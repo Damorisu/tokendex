@@ -16,13 +16,35 @@ pub struct Block {
     pub peak: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cost {
+    pub cost_usd: f64,
+    pub unpriced_tokens: u64,
+}
+
+impl Cost {
+    fn add(&mut self, cost: Option<f64>, tokens: u64) {
+        if let Some(value) = cost {
+            self.cost_usd += value;
+        } else {
+            self.unpriced_tokens = self.unpriced_tokens.saturating_add(tokens);
+        }
+    }
+}
+
 pub struct ToolStats {
     pub today: Usage,
+    pub today_cost: Cost,
     pub yesterday: Usage,
+    pub yesterday_cost: Cost,
     pub week: Usage,
+    pub week_cost: Cost,
     pub month: Usage,
+    pub month_cost: Cost,
     pub range: Usage,
+    pub range_cost: Cost,
     pub all: Usage,
+    pub all_cost: Cost,
     pub sessions_range: usize,
     pub live: usize,
     pub block: Block,
@@ -35,11 +57,17 @@ impl Default for ToolStats {
     fn default() -> Self {
         Self {
             today: Usage::default(),
+            today_cost: Cost::default(),
             yesterday: Usage::default(),
+            yesterday_cost: Cost::default(),
             week: Usage::default(),
+            week_cost: Cost::default(),
             month: Usage::default(),
+            month_cost: Cost::default(),
             range: Usage::default(),
+            range_cost: Cost::default(),
             all: Usage::default(),
+            all_cost: Cost::default(),
             sessions_range: 0,
             live: 0,
             block: Block::default(),
@@ -114,6 +142,7 @@ pub struct ModelRow {
     pub tool: Tool,
     pub model: Arc<str>,
     pub tokens: u64,
+    pub cost_usd: Option<f64>,
     pub sessions: usize,
 }
 
@@ -125,6 +154,7 @@ pub struct SessionRow {
     pub first: i64,
     pub last: i64,
     pub usage: Usage,
+    pub cost_usd: Option<f64>,
     pub hour: [u64; 12],
 }
 
@@ -139,6 +169,7 @@ impl SessionRow {
 
 pub struct Report {
     pub now: i64,
+    pub usd_krw: f64,
     pub today: NaiveDate,
     pub days: usize,
     pub tools: [ToolStats; 3],
@@ -171,7 +202,7 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
     let mut heat: Vec<(NaiveDate, [u64; 24])> = (0..7)
         .map(|i| (today - Duration::days(6 - i), [0; 24]))
         .collect();
-    let mut models: HashMap<(Tool, &str), (u64, HashSet<&str>)> = HashMap::new();
+    let mut models: HashMap<(Tool, &str), (u64, HashSet<&str>, Option<f64>)> = HashMap::new();
     let mut range_sessions: [HashSet<&str>; 3] = Default::default();
     let mut sessions: HashMap<(Tool, &str), SessionRow> = HashMap::new();
     let mut per_tool: [Vec<(i64, u64)>; 3] = Default::default();
@@ -183,9 +214,11 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
         };
         let t = e.tool.idx();
         let total = e.usage.total();
+        let cost = crate::pricing::cost(e);
         let age = (today - dt.date_naive()).num_days();
         let s = &mut tools[t];
         s.all.add(&e.usage);
+        s.all_cost.add(cost, total);
         first_ts = Some(first_ts.map_or(e.ts, |f| f.min(e.ts)));
         per_tool[t].push((e.ts, total));
         if age < 0 || e.ts > now {
@@ -209,26 +242,34 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
 
         if age == 0 {
             s.today.add(&e.usage);
+            s.today_cost.add(cost, total);
         }
         if age == 1 {
             s.yesterday.add(&e.usage);
+            s.yesterday_cost.add(cost, total);
         }
         if age < 7 {
             s.week.add(&e.usage);
+            s.week_cost.add(cost, total);
             let hour = &mut heat[6 - age as usize].1[dt.hour() as usize];
             *hour = hour.saturating_add(total);
         }
         if age < 30 {
             s.month.add(&e.usage);
+            s.month_cost.add(cost, total);
         }
         if (age as usize) < days {
             s.range.add(&e.usage);
+            s.range_cost.add(cost, total);
             range_sessions[t].insert(&*e.session);
             let day = &mut daily[days - 1 - age as usize].1[t];
             *day = day.saturating_add(total);
             let m = models.entry((e.tool, &*e.model)).or_default();
             m.0 = m.0.saturating_add(total);
             m.1.insert(&*e.session);
+            if let Some(value) = cost {
+                m.2 = Some(m.2.unwrap_or(0.0) + value);
+            }
 
             let row = sessions
                 .entry((e.tool, &*e.session))
@@ -240,9 +281,13 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
                     first: e.ts,
                     last: e.ts,
                     usage: Usage::default(),
+                    cost_usd: None,
                     hour: [0; 12],
                 });
             row.usage.add(&e.usage);
+            if let Some(value) = cost {
+                row.cost_usd = Some(row.cost_usd.unwrap_or(0.0) + value);
+            }
             row.first = row.first.min(e.ts);
             if e.ts >= row.last {
                 row.last = e.ts;
@@ -275,11 +320,12 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
 
     let mut models: Vec<ModelRow> = models
         .into_iter()
-        .map(|((tool, m), (tokens, s))| ModelRow {
+        .map(|((tool, m), (tokens, s, cost_usd))| ModelRow {
             tool,
             model: Arc::from(m),
             tokens,
             sessions: s.len(),
+            cost_usd,
         })
         .collect();
     models.sort_by(|a, b| {
@@ -291,6 +337,7 @@ pub fn build(c: &Collected, days: usize, now: i64) -> Report {
 
     Report {
         now,
+        usd_krw: crate::pricing::DEFAULT_USD_KRW,
         today,
         days,
         tools,
@@ -339,9 +386,10 @@ fn block(events: &mut [(i64, u64)], now: i64) -> Block {
 
 pub fn to_json(r: &Report) -> serde_json::Value {
     use serde_json::json;
-    let u = |u: &Usage| {
+    let u = |u: &Usage, c: Cost| {
         json!({ "total": u.total(), "input": u.input, "output": u.output,
-                "cache_read": u.cache_read, "cache_write": u.cache_write })
+                "cache_read": u.cache_read, "cache_write": u.cache_write,
+                "cost_usd": c.cost_usd, "unpriced_tokens": c.unpriced_tokens })
     };
     let window = |w: Option<WindowStats>| {
         w.map(|w| json!({
@@ -362,9 +410,9 @@ pub fn to_json(r: &Report) -> serde_json::Value {
             json!({
                 "found": r.sources[t.idx()].found,
                 "files": r.sources[t.idx()].files,
-                "today": u(&s.today), "yesterday": u(&s.yesterday), "last_7_days": u(&s.week),
-                "last_30_days": u(&s.month), "all_time": u(&s.all),
-                "range": u(&s.range), "sessions_in_range": s.sessions_range,
+                "today": u(&s.today, s.today_cost), "yesterday": u(&s.yesterday, s.yesterday_cost), "last_7_days": u(&s.week, s.week_cost),
+                "last_30_days": u(&s.month, s.month_cost), "all_time": u(&s.all, s.all_cost),
+                "range": u(&s.range, s.range_cost), "sessions_in_range": s.sessions_range,
                 "live_sessions": s.live,
                 "tokens_per_minute": { "1m": s.rate[0], "5m": s.rate[1], "15m": s.rate[2] },
                 "last_60_minutes": s.minutes.as_slice(), "rate_limits": limits[t.idx()],
@@ -384,7 +432,33 @@ pub fn to_json(r: &Report) -> serde_json::Value {
             }))),
         ),
     ]);
+    let mut totals = serde_json::Map::new();
+    for (key, select) in [
+        (
+            "today",
+            (|s: &ToolStats| (s.today, s.today_cost)) as fn(&ToolStats) -> (Usage, Cost),
+        ),
+        ("yesterday", |s: &ToolStats| (s.yesterday, s.yesterday_cost)),
+        ("last_7_days", |s: &ToolStats| (s.week, s.week_cost)),
+        ("last_30_days", |s: &ToolStats| (s.month, s.month_cost)),
+        ("all_time", |s: &ToolStats| (s.all, s.all_cost)),
+    ] {
+        let (tokens, usd) = r
+            .tools
+            .iter()
+            .map(select)
+            .fold((0u64, 0.0), |(tokens, usd), (u, c)| {
+                (tokens.saturating_add(u.total()), usd + c.cost_usd)
+            });
+        totals.insert(
+            key.into(),
+            json!({"tokens": tokens, "cost_usd": usd, "cost_krw": usd * r.usd_krw}),
+        );
+    }
     json!({
+        "pricing": {"usd_krw": r.usd_krw, "basis": "api_list_price"},
+        "totals": totals,
+        "sessions": r.sessions.iter().map(|s| json!({"tool": s.tool.key(), "session": &*s.session, "project": s.project.as_deref(), "model": &*s.model, "first": s.first, "last": s.last, "usage": {"total": s.usage.total(), "input": s.usage.input, "output": s.usage.output, "cache_read": s.usage.cache_read, "cache_write": s.usage.cache_write}, "cost_usd": s.cost_usd})).collect::<Vec<_>>(),
         "generated_at": r.now,
         "range_days": r.days,
         "first_event_at": r.first_ts,
@@ -393,7 +467,7 @@ pub fn to_json(r: &Report) -> serde_json::Value {
         "daily": r.daily.iter().map(|(d, v)| json!({
             "date": d.to_string(), "claude": v[0], "codex": v[1], "agy": v[2] })).collect::<Vec<_>>(),
         "models": r.models.iter().map(|m| json!({
-            "tool": m.tool.key(), "model": &*m.model, "tokens": m.tokens, "sessions": m.sessions })).collect::<Vec<_>>(),
+            "tool": m.tool.key(), "model": &*m.model, "tokens": m.tokens, "sessions": m.sessions, "cost_usd": m.cost_usd })).collect::<Vec<_>>(),
     })
 }
 
@@ -406,6 +480,7 @@ mod tests {
         Event {
             tool,
             ts,
+            fast: false,
             model: Arc::from("model"),
             session: Arc::from("session"),
             project: None,
@@ -414,6 +489,54 @@ mod tests {
                 ..Usage::default()
             },
         }
+    }
+
+    #[test]
+    fn costs_follow_periods_and_unpriced_tokens_remain_visible() {
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 30, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let mut c = Collected::default();
+        for tool in Tool::ALL {
+            for (age, model) in [
+                (0, "claude-opus-5-5"),
+                (1, "claude-opus-5-5"),
+                (6, "unknown"),
+                (29, "claude-opus-5-5"),
+                (31, "claude-opus-5-5"),
+            ] {
+                let mut e = event(tool, now - age * 86400, 1_000_000);
+                e.model = Arc::from(model);
+                c.events.push(e);
+            }
+        }
+        let r = build(&c, 7, now);
+        for s in &r.tools {
+            assert_eq!(s.today_cost.cost_usd, 4.0);
+            assert_eq!(s.yesterday_cost.cost_usd, 4.0);
+            assert_eq!(s.week_cost.cost_usd, 8.0);
+            assert_eq!(s.week_cost.unpriced_tokens, 1_000_000);
+            assert_eq!(s.month_cost.cost_usd, 12.0);
+            assert_eq!(s.all_cost.cost_usd, 16.0);
+            assert_eq!(s.range_cost.cost_usd, 8.0);
+        }
+        assert!(
+            r.models
+                .iter()
+                .find(|m| &*m.model == "unknown")
+                .unwrap()
+                .cost_usd
+                .is_none()
+        );
+        let json = to_json(&r);
+        assert_eq!(json["totals"]["today"]["cost_usd"], 12.0);
+        assert_eq!(json["totals"]["last_7_days"]["cost_usd"], 24.0);
+        assert_eq!(
+            json["tools"]["agy"]["last_7_days"]["unpriced_tokens"],
+            1_000_000
+        );
     }
 
     #[test]
@@ -594,6 +717,7 @@ mod tests {
         let now = Local::now().timestamp();
         let ev = |ago: i64, tokens: u64, session: &str| Event {
             tool: Tool::Codex,
+            fast: false,
             ts: now - ago,
             model: Arc::from("m"),
             session: Arc::from(session),

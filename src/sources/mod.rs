@@ -26,7 +26,9 @@ impl TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let p = std::env::temp_dir().join(format!(
-                "tokendex-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                "tokendex-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -71,7 +73,8 @@ pub fn read_new_lines(p: &Path, cursor: &LineCursor, len: u64, append: bool) -> 
     let mut reset = !append || cursor.offset > len;
     let mut offset = if reset { 0 } else { cursor.offset };
     if offset > 0 {
-        f.seek(SeekFrom::Start(offset - cursor.tail.len() as u64)).ok()?;
+        f.seek(SeekFrom::Start(offset - cursor.tail.len() as u64))
+            .ok()?;
         let mut tail = vec![0; cursor.tail.len()];
         f.read_exact(&mut tail).ok()?;
         if tail != cursor.tail {
@@ -88,14 +91,21 @@ pub fn read_new_lines(p: &Path, cursor: &LineCursor, len: u64, append: bool) -> 
     }
     let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     buf.truncate(end);
-    let mut tail = if reset { Vec::new() } else { cursor.tail.clone() };
+    let mut tail = if reset {
+        Vec::new()
+    } else {
+        cursor.tail.clone()
+    };
     tail.extend_from_slice(&buf[buf.len().saturating_sub(TAIL)..]);
     if tail.len() > TAIL {
         tail.drain(..tail.len() - TAIL);
     }
     Some(NewLines {
         text: lossy(buf),
-        cursor: LineCursor { offset: offset + end as u64, tail },
+        cursor: LineCursor {
+            offset: offset + end as u64,
+            tail,
+        },
         reset,
     })
 }

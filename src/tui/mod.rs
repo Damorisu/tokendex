@@ -58,6 +58,7 @@ impl Sort {
 }
 
 pub struct Opts {
+    pub usd_krw: f64,
     pub refresh: Duration,
     pub days: usize,
     pub agy_quota: bool,
@@ -102,6 +103,7 @@ impl Drop for QuotaWorker {
 }
 
 pub struct App {
+    usd_krw: f64,
     data: Option<Collected>,
     quota: QuotaState,
     demo: bool,
@@ -122,6 +124,7 @@ pub struct App {
 impl App {
     pub fn new(opts: &Opts) -> Self {
         App {
+            usd_krw: opts.usd_krw,
             data: None,
             demo: opts.demo,
             quota: if opts.agy_quota {
@@ -151,6 +154,7 @@ impl App {
     fn rebuild_at(&mut self, now: i64) {
         let Some(data) = &self.data else { return };
         let mut r = stats::build(data, self.days, now);
+        r.usd_krw = self.usd_krw;
         r.sessions.sort_by(|a, b| {
             let order = match self.sort {
                 Sort::Recent => b.last.cmp(&a.last),
@@ -449,6 +453,7 @@ mod tests {
     #[test]
     fn demo_worker_refreshes_without_starting_a_quota_worker_or_overwriting_fake_limits() {
         let opts = Opts {
+            usd_krw: crate::pricing::DEFAULT_USD_KRW,
             refresh: Duration::from_millis(10),
             days: 14,
             agy_quota: true,
@@ -477,6 +482,7 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
         for view in View::ALL {
             let opts = Opts {
+                usd_krw: crate::pricing::DEFAULT_USD_KRW,
                 refresh: Duration::from_secs(2),
                 days: 14,
                 agy_quota: true,
@@ -491,7 +497,7 @@ mod tests {
                 if width == 140 {
                     assert_eq!(text.contains("PROJECT"), view == View::Sessions);
                     if view == View::Dashboard {
-                        assert!(text.contains("2 live sessions"));
+                        assert!(text.contains("2 live"));
                         assert!(text.contains("● live"));
                     } else {
                         assert!(text.contains("webapp"));
@@ -564,6 +570,7 @@ mod tests {
         let snapshot = agy::parse_quota(r#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.25},{"id":"3p-weekly","remaining_fraction":0.5}]}]}}}"#, 123).unwrap();
         for before_scan in [false, true] {
             let mut app = App::new(&Opts {
+                usd_krw: crate::pricing::DEFAULT_USD_KRW,
                 refresh: Duration::from_secs(2),
                 days: 14,
                 agy_quota: true,
@@ -605,6 +612,7 @@ mod tests {
             .flat_map(|tool| {
                 ["b", "a"].map(|session| UsageEvent {
                     tool,
+                    fast: false,
                     ts: now - 10,
                     model: Arc::from("m"),
                     session: Arc::from(session),
@@ -617,6 +625,7 @@ mod tests {
             })
             .collect();
         let mut app = App::new(&Opts {
+            usd_krw: crate::pricing::DEFAULT_USD_KRW,
             refresh: Duration::from_secs(2),
             days: 14,
             agy_quota: false,
@@ -665,6 +674,7 @@ mod tests {
         let mut events = app.data.as_ref().unwrap().events.clone();
         events.push(UsageEvent {
             tool: Tool::Claude,
+            fast: false,
             ts: chrono::Local::now().timestamp() - 8 * 86400,
             model: Arc::from("old-model"),
             session: Arc::from("old-session"),

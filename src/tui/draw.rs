@@ -1,6 +1,6 @@
 use super::theme::*;
 use super::{App, Sort, View};
-use crate::fmt::{ago, dur, ellipsize, human, human_f, md, nice_ceil};
+use crate::fmt::{ago, dur, ellipsize, human, human_f, krw, md, nice_ceil};
 use crate::model::{Tool, Usage};
 use crate::stats::{Report, SPARK_MIN, SessionRow, WindowStats};
 use chrono::{Local, TimeZone};
@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Widget};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -34,7 +34,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         View::Sessions => session_panel(f, body, &report, app),
     }
     if app.help {
-        draw_help(f, body, app);
+        draw_help(f, body, app, report.usd_krw);
     }
     app.report = Some(report);
 }
@@ -61,7 +61,9 @@ fn draw_footer(f: &mut Frame, area: Rect, view: View) {
     );
 }
 
-fn draw_help(f: &mut Frame, area: Rect, app: &App) {
+fn draw_help(f: &mut Frame, area: Rect, app: &App, rate: f64) {
+    let cost_help =
+        format!("Cost = API list-price equivalent at {rate} KRW/USD (not a subscription bill)");
     let lines = [
         "q / Esc / Ctrl-C  quit",
         "r                 rescan now",
@@ -75,10 +77,16 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         "ETA uses the last 5 minutes; below 1% used it is unknown.",
         "Expired windows show 100% left until a fresh snapshot.",
         "● live: usage recorded in the last 2 minutes.",
+        &cost_help,
     ]
     .map(|s| Line::styled(s, dim()));
-    let w = area.width.min(66);
-    let h = area.height.min(lines.len() as u16 + 2);
+    let w = area.width.min(86);
+    let content_width = w.saturating_sub(2).max(1) as usize;
+    let content_height: usize = lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(content_width))
+        .sum();
+    let h = area.height.min(content_height as u16 + 2);
     let popup = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -90,7 +98,12 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(" ? Help ", Style::new().fg(KEY_FG).bg(KEY_BG)),
         Span::styled(format!("· rescan every {}s ", app.refresh.as_secs()), dim()),
     ]);
-    f.render_widget(Paragraph::new(lines.to_vec()).block(panel(title)), popup);
+    f.render_widget(
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .block(panel(title)),
+        popup,
+    );
 }
 
 fn dashboard(f: &mut Frame, area: Rect, r: &Report) {
@@ -120,7 +133,13 @@ fn dashboard(f: &mut Frame, area: Rect, r: &Report) {
 }
 
 fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
-    let left_pct = if area.width >= 120 { 42 } else { 50 };
+    let left_pct = if area.width >= 120 {
+        55
+    } else if area.width >= 80 {
+        65
+    } else {
+        100
+    };
     let [totals, graph] = Layout::horizontal([
         Constraint::Percentage(left_pct),
         Constraint::Percentage(100 - left_pct),
@@ -150,15 +169,25 @@ fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
     }
     let digits = block_number(&number);
     let digits_width = digits[0].width();
-    let large = inner.height >= 3 && digits_width <= inner.width as usize;
+    let amount = krw(
+        r.tools.iter().map(|s| s.today_cost.cost_usd).sum(),
+        r.usd_krw,
+    );
+    let large = inner.height >= 3 && digits_width + 2 + amount.width() + 2 <= inner.width as usize;
     let mut lines: Vec<Line> = if large {
         digits
             .into_iter()
             .map(|s| Line::styled(s, bold()))
             .collect()
     } else {
+        let tokens = format!("{} tokens today", human(today));
+        let priced = format!("{tokens} · {amount}");
         vec![Line::styled(
-            format!("{} tokens today", human(today)),
+            if priced.width() <= inner.width as usize {
+                priced
+            } else {
+                tokens
+            },
             bold(),
         )]
     };
@@ -171,13 +200,13 @@ fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
         )));
     }
     lines.push(Line::from(values));
-    let summary = format!(
+    let tokens_summary = format!(
         "7d {} · 30d {} · yday {}",
         human(sum(|s| s.week.total())),
         human(sum(|s| s.month.total())),
         human(sum(|s| s.yesterday.total()))
     );
-    lines.push(Line::styled(summary, dim()));
+    lines.push(Line::styled(tokens_summary, dim()));
     f.render_widget(Paragraph::new(lines), inner);
     if large && digits_width + 2 < inner.width as usize {
         let info = Rect::new(
@@ -188,9 +217,15 @@ fn draw_header(f: &mut Frame, area: Rect, r: &Report) {
         );
         let rate: f64 = r.tools.iter().map(|s| s.rate[1]).sum();
         let live: usize = r.tools.iter().map(|s| s.live).sum();
+        let current = format!("now ~{}/min", human_f(rate));
+        let live_note = format!("{current} · {live} live");
         let mut notes = vec![
-            format!("now ~{}/min", human_f(rate)),
-            format!("{live} live sessions"),
+            amount,
+            if live_note.width() <= info.width as usize {
+                live_note
+            } else {
+                current
+            },
         ];
         if let Some(first) = first_to_run_out(r) {
             notes.push(first);
@@ -671,7 +706,7 @@ fn draw_models(f: &mut Frame, area: Rect, r: &Report) {
         .take(inner.height as usize)
         .map(|m| {
             let name = ellipsize(&m.model, name_w);
-            Line::from(vec![
+            let spans = vec![
                 Span::styled("■ ", tool(m.tool.idx())),
                 Span::raw(format!(
                     "{name}{} ",
@@ -679,7 +714,8 @@ fn draw_models(f: &mut Frame, area: Rect, r: &Report) {
                 )),
                 hbar(m.tokens as f64 / top as f64, bar_w, TOOL[m.tool.idx()]),
                 Span::raw(format!(" {:>7}", human(m.tokens))),
-            ])
+            ];
+            Line::from(spans)
         })
         .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(lines), inner);
@@ -1121,6 +1157,7 @@ mod tests {
             .flat_map(|i| {
                 Tool::ALL.map(|tool| Event {
                     tool,
+                    fast: false,
                     ts: now - i as i64 * 3700,
                     model: Arc::from("모델-model-with-a-long-name-xyz".repeat(2)),
                     session: Arc::from(format!("session-{}", i % 7)),
@@ -1130,6 +1167,7 @@ mod tests {
                         output: 567,
                         cache_read: 89_000,
                         cache_write: 10,
+                        cache_write_1h: 0,
                     },
                 })
             })
@@ -1154,6 +1192,7 @@ mod tests {
             days: 14,
             agy_quota: true,
             demo: false,
+            usd_krw: crate::pricing::DEFAULT_USD_KRW,
             view: View::Dashboard,
         });
         app.data = Some(Collected {
@@ -1350,7 +1389,7 @@ mod tests {
             text.contains("first to run out: Claude 5h in ~1h09m"),
             "{text}"
         );
-        assert!(text.contains("3 live sessions"));
+        assert!(text.contains("3 live"));
     }
 
     #[test]
@@ -1392,6 +1431,43 @@ mod tests {
     }
 
     #[test]
+    fn only_today_header_shows_money_at_every_supported_width() {
+        let mut app = app_with_data(3);
+        let r = app.report.as_mut().unwrap();
+        for tool in &mut r.tools {
+            tool.today_cost = crate::stats::Cost {
+                cost_usd: 10.0,
+                unpriced_tokens: 1,
+            };
+        }
+        let amount = krw(30.0, r.usd_krw);
+        for width in 60..=220 {
+            app.set_view(View::Dashboard);
+            let text = render(&mut app, width, 45);
+            assert_eq!(text.matches('₩').count(), 1, "width {width}:\n{text}");
+            assert!(text.contains(&amount), "width {width}:\n{text}");
+            assert!(text.lines().take(7).any(|line| line.contains(&amount)));
+            assert!(!text.lines().skip(7).any(|line| line.contains('₩')));
+            assert!(!text.contains("at API prices"));
+            app.set_view(View::Sessions);
+            let text = render(&mut app, width, 45);
+            assert!(!text.contains('₩'), "width {width}:\n{text}");
+            assert!(!text.contains("COST"));
+        }
+    }
+
+    #[test]
+    fn narrow_header_omits_money_that_does_not_fit() {
+        let mut app = app_with_data(3);
+        for tool in &mut app.report.as_mut().unwrap().tools {
+            tool.today_cost.cost_usd = 1e30;
+        }
+        let text = render(&mut app, 60, 45);
+        assert!(text.contains("tokens today"));
+        assert!(!text.contains('₩'));
+    }
+
+    #[test]
     fn tiny_frames_and_layout_breakpoints_never_overflow() {
         let mut app = app_with_data(3);
         for w in [
@@ -1410,6 +1486,7 @@ mod tests {
                     days: 14,
                     agy_quota: true,
                     demo: false,
+                    usd_krw: crate::pricing::DEFAULT_USD_KRW,
                     view: View::Dashboard,
                 });
                 render(&mut loading, w, h);
@@ -1425,7 +1502,6 @@ mod tests {
         for label in [
             "tokendex · today",
             "60m · tokens/min",
-            "-60m",
             "-30m",
             "■ Claude",
             "● live",
@@ -1554,6 +1630,7 @@ mod tests {
             days: 14,
             agy_quota: true,
             demo: false,
+            usd_krw: crate::pricing::DEFAULT_USD_KRW,
             view: View::Dashboard,
         });
         assert!(render(&mut app, 80, 24).contains("Scanning logs"));

@@ -1,6 +1,7 @@
 mod demo;
 mod fmt;
 mod model;
+mod pricing;
 mod scan;
 mod sources;
 mod stats;
@@ -18,6 +19,7 @@ USAGE
 OPTIONS
   -r, --refresh <S>   rescan interval in seconds (1–60, default 2)
   -d, --days <N>      initial range: 7, 14, 30, 60 or 90 (default 14)
+      --krw-rate <RATE>  KRW per USD (100–10000; TOKENDEX_USD_KRW, default 1335.4)
       --json          print one snapshot as JSON and exit
       --demo          use synthetic data only (no logs or agy commands)
       --once          print one frame as plain text and exit (like top -b)
@@ -65,6 +67,7 @@ fn frame_size(size: Option<(u16, u16)>) -> (u16, u16) {
 }
 
 fn main() {
+    let mut krw_rate_arg = None;
     let mut refresh = 2u64;
     let mut days = 14usize;
     let mut json = false;
@@ -85,6 +88,12 @@ fn main() {
             "-V" | "--version" => {
                 println!("tokendex {}", env!("CARGO_PKG_VERSION"));
                 return;
+            }
+            "--krw-rate" => {
+                krw_rate_arg = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--krw-rate needs a number")),
+                );
             }
             "--json" => json = true,
             "--demo" => demo = true,
@@ -129,6 +138,14 @@ fn main() {
         }
     }
 
+    let rate_text = krw_rate_arg.or_else(|| {
+        (!demo)
+            .then(|| std::env::var("TOKENDEX_USD_KRW").ok())
+            .flatten()
+    });
+    let usd_krw = rate_text
+        .map(|s| parse_rate(&s).unwrap_or_else(|| die("KRW rate must be between 100 and 10000")))
+        .unwrap_or(pricing::DEFAULT_USD_KRW);
     if json && screenshot.is_some() {
         die("--json and --screenshot cannot be combined");
     }
@@ -143,7 +160,8 @@ fn main() {
         } else {
             chrono::Local::now().timestamp()
         };
-        let report = stats::build(&data, days, now);
+        let mut report = stats::build(&data, days, now);
+        report.usd_krw = usd_krw;
         let text = serde_json::to_string_pretty(&stats::to_json(&report)).unwrap_or_default();
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
@@ -151,6 +169,7 @@ fn main() {
     if once || screenshot.is_some() {
         let (w, h) = frame_size(size);
         let opts = tui::Opts {
+            usd_krw,
             refresh: Duration::from_secs(refresh),
             days,
             agy_quota,
@@ -171,6 +190,7 @@ fn main() {
         die("the dashboard needs a terminal; use --json for scripts");
     }
     if let Err(e) = tui::run(tui::Opts {
+        usd_krw,
         refresh: Duration::from_secs(refresh),
         days,
         agy_quota,
@@ -178,5 +198,24 @@ fn main() {
         view,
     }) {
         die(&e.to_string());
+    }
+}
+
+fn parse_rate(text: &str) -> Option<f64> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (100.0..=10000.0).contains(v))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exchange_rate_bounds() {
+        for value in ["100", "1335.4", "10000"] {
+            assert!(super::parse_rate(value).is_some());
+        }
+        for value in ["99", "10001", "NaN", "inf", ""] {
+            assert!(super::parse_rate(value).is_none());
+        }
     }
 }

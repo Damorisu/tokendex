@@ -62,7 +62,11 @@ pub fn query_quota_until(timeout: Duration, cancelled: impl Fn() -> bool) -> Opt
 }
 
 #[cfg(test)]
-fn run_quota_command(command: Command, timeout: Duration, cancelled: impl Fn() -> bool) -> Option<QuotaSnapshot> {
+fn run_quota_command(
+    command: Command,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<QuotaSnapshot> {
     let dir = TempDir::new().ok()?;
     run_quota_command_in(command, &dir, timeout, cancelled)
 }
@@ -229,7 +233,9 @@ pub fn workspace_sources() -> Vec<PathBuf> {
 pub fn workspaces() -> HashMap<String, Arc<str>> {
     let mut map = HashMap::new();
     let src = workspace_sources();
-    let Some((history, databases)) = src.split_last() else { return map };
+    let Some((history, databases)) = src.split_last() else {
+        return map;
+    };
     if let Ok(text) = std::fs::read_to_string(history) {
         #[derive(Deserialize)]
         struct H {
@@ -238,7 +244,10 @@ pub fn workspaces() -> HashMap<String, Arc<str>> {
             workspace: Option<String>,
         }
         for line in text.lines() {
-            if let Ok(H { conversation_id: Some(id), workspace: Some(ws) }) = serde_json::from_str::<H>(line)
+            if let Ok(H {
+                conversation_id: Some(id),
+                workspace: Some(ws),
+            }) = serde_json::from_str::<H>(line)
                 && let Some(name) = project_name(&ws)
             {
                 map.insert(id, name);
@@ -250,12 +259,16 @@ pub fn workspaces() -> HashMap<String, Arc<str>> {
             continue;
         }
         let rows = with_db(db, |c| {
-            let mut stmt = c.prepare("select conversation_id, workspace_uris from conversation_summaries")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut stmt =
+                c.prepare("select conversation_id, workspace_uris from conversation_summaries")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             Ok(rows.flatten().collect::<Vec<_>>())
         });
         for (id, uris) in rows.unwrap_or_default() {
-            let first = serde_json::from_str::<Vec<String>>(&uris).ok().and_then(|v| v.into_iter().next());
+            let first = serde_json::from_str::<Vec<String>>(&uris)
+                .ok()
+                .and_then(|v| v.into_iter().next());
             if let Some(name) = first.as_deref().and_then(|u| project_name(&uri_path(u))) {
                 map.insert(id, name);
             }
@@ -271,7 +284,10 @@ fn uri_path(uri: &str) -> String {
     while i < raw.len() {
         let hex = |b: u8| (b as char).to_digit(16);
         if raw[i] == b'%'
-            && let (Some(h), Some(l)) = (raw.get(i + 1).and_then(|b| hex(*b)), raw.get(i + 2).and_then(|b| hex(*b)))
+            && let (Some(h), Some(l)) = (
+                raw.get(i + 1).and_then(|b| hex(*b)),
+                raw.get(i + 2).and_then(|b| hex(*b)),
+            )
         {
             out.push((h * 16 + l) as u8);
             i += 3;
@@ -297,7 +313,9 @@ fn uri_escape(p: &Path) -> String {
     let mut out = String::new();
     for b in p.to_string_lossy().bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -307,7 +325,9 @@ fn uri_escape(p: &Path) -> String {
 fn open_immutable(p: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         format!("file:{}?immutable=1", uri_escape(p)),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
 }
 
@@ -316,18 +336,30 @@ fn with_db<T>(p: &Path, f: impl Fn(&Connection) -> rusqlite::Result<T>) -> rusql
     if std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) == 0 {
         return f(&open_immutable(p)?);
     }
-    let io_error = |e: std::io::Error| rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), Some(e.to_string())
-    );
+    let io_error = |e: std::io::Error| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(e.to_string()),
+        )
+    };
     let dir = TempDir::new().map_err(io_error)?;
     let copy = dir.path().join("snapshot.db");
     let copy_wal = wal_path(&copy);
-    std::fs::copy(p, &copy).and_then(|_| std::fs::copy(&wal, &copy_wal)).map_err(io_error)?;
-    let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    std::fs::copy(p, &copy)
+        .and_then(|_| std::fs::copy(&wal, &copy_wal))
+        .map_err(io_error)?;
+    let conn = Connection::open_with_flags(
+        &copy,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     f(&conn)
 }
 
-fn read_events(conn: &Connection, p: &Path, workspaces: &HashMap<String, Arc<str>>) -> rusqlite::Result<Vec<Event>> {
+fn read_events(
+    conn: &Connection,
+    p: &Path,
+    workspaces: &HashMap<String, Arc<str>>,
+) -> rusqlite::Result<Vec<Event>> {
     let has_gen: i64 = conn.query_row(
         "select count(*) from sqlite_master where type='table' and name='gen_metadata'",
         [],
@@ -344,7 +376,10 @@ fn read_events(conn: &Connection, p: &Path, workspaces: &HashMap<String, Arc<str
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let project = workspaces.get(&stem).cloned();
     let session: Arc<str> = Arc::from(stem);
 
@@ -362,15 +397,28 @@ fn read_events(conn: &Connection, p: &Path, workspaces: &HashMap<String, Arc<str
             .and_then(|s| steps.range(..=s).next_back().map(|(_, t)| *t))
             .unwrap_or(mtime);
         let name = g.model.unwrap_or_else(|| "gemini".into());
-        let model = models.entry(name.clone()).or_insert_with(|| Arc::from(name)).clone();
-        out.push(Event { tool: Tool::Agy, ts, model, session: session.clone(), project: project.clone(), usage: g.usage });
+        let model = models
+            .entry(name.clone())
+            .or_insert_with(|| Arc::from(name))
+            .clone();
+        out.push(Event {
+            tool: Tool::Agy,
+            fast: false,
+            ts,
+            model,
+            session: session.clone(),
+            project: project.clone(),
+            usage: g.usage,
+        });
     }
     Ok(out)
 }
 
 fn step_times(conn: &Connection) -> rusqlite::Result<BTreeMap<i64, i64>> {
     let mut stmt = conn.prepare("select idx, metadata from steps")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    })?;
     let mut map = BTreeMap::new();
     for (idx, meta) in rows.flatten() {
         let ts = meta.as_deref().and_then(|m| {
@@ -394,7 +442,11 @@ struct Gen {
 fn parse_gen(data: &[u8]) -> Option<Gen> {
     let top = pb::fields(data)?;
     let inner = pb::fields(pb::bytes(&top, 1)?)?;
-    let mut g = Gen { usage: Usage::default(), model: None, step: None };
+    let mut g = Gen {
+        usage: Usage::default(),
+        model: None,
+        step: None,
+    };
     let mut found = false;
     for (f, v) in &inner {
         let Val::Bytes(b) = v else { continue };
@@ -407,6 +459,7 @@ fn parse_gen(data: &[u8]) -> Option<Gen> {
                         output: pb::varint_field(&u, 3).unwrap_or(0),
                         cache_read: pb::varint_field(&u, 5).unwrap_or(0),
                         cache_write: 0,
+                        cache_write_1h: 0,
                     };
                     found = true;
                 }
@@ -585,12 +638,23 @@ mod tests {
     fn usage_stays_at_fields_1_17_2() {
         let data = [0x0a, 11, 0x8a, 1, 8, 0x12, 6, 0x10, 7, 0x18, 11, 0x28, 13];
         let usage = parse_gen(&data).unwrap().usage;
-        assert_eq!([usage.input, usage.output, usage.cache_read, usage.cache_write], [7, 11, 13, 0]);
+        assert_eq!(
+            [
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.cache_write
+            ],
+            [7, 11, 13, 0]
+        );
     }
 
     #[test]
     fn workspace_uris_decode_to_project_names() {
-        assert_eq!(uri_path("file:///Users/a/%20projects/my-app"), "/Users/a/ projects/my-app");
+        assert_eq!(
+            uri_path("file:///Users/a/%20projects/my-app"),
+            "/Users/a/ projects/my-app"
+        );
         assert_eq!(uri_path("file:///x/100%"), "/x/100%");
     }
 
@@ -600,16 +664,21 @@ mod tests {
     }
 
     fn db_file(conn: &Connection) -> rusqlite::Result<PathBuf> {
-        conn.query_row("select file from pragma_database_list where name = 'main'", [], |r| {
-            r.get::<_, String>(0).map(PathBuf::from)
-        })
+        conn.query_row(
+            "select file from pragma_database_list where name = 'main'",
+            [],
+            |r| r.get::<_, String>(0).map(PathBuf::from),
+        )
     }
 
     fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-        std::fs::read_dir(dir).unwrap().map(|e| {
-            let p = e.unwrap().path();
-            (p.file_name().unwrap().into(), std::fs::read(&p).unwrap())
-        }).collect()
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.file_name().unwrap().into(), std::fs::read(&p).unwrap())
+            })
+            .collect()
     }
 
     #[test]
@@ -631,11 +700,18 @@ mod tests {
                 assert_ne!(copy_a, copy_b);
                 assert_ne!(copy_a, paths[0]);
                 assert_ne!(copy_b, paths[1]);
-                assert_eq!(ca.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?, 0);
-                assert_eq!(cb.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?, 1);
+                assert_eq!(
+                    ca.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    cb.query_row("select value from marker", [], |r| r.get::<_, i64>(0))?,
+                    1
+                );
                 Ok([copy_a, copy_b])
             })
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!([contents(a.path()), contents(b.path())], before);
         for p in copies {
             assert!(!p.parent().unwrap().exists());
@@ -647,9 +723,15 @@ mod tests {
     fn immutable_reads_do_not_create_sidecars() {
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("immutable.db");
-        Connection::open(&p).unwrap().execute_batch("create table marker(value integer);").unwrap();
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch("create table marker(value integer);")
+            .unwrap();
         let before = contents(dir.path());
-        assert_eq!(with_db(&p, db_file).unwrap(), std::fs::canonicalize(&p).unwrap());
+        assert_eq!(
+            with_db(&p, db_file).unwrap(),
+            std::fs::canonicalize(&p).unwrap()
+        );
         assert_eq!(contents(dir.path()), before);
     }
 
@@ -664,17 +746,25 @@ mod tests {
         for (root, count) in roots.iter().zip([1, 3, 2]) {
             std::fs::create_dir_all(root).unwrap();
             let conn = Connection::open(root.join("same.db")).unwrap();
-            conn.execute_batch("create table gen_metadata(idx integer, data blob);").unwrap();
+            conn.execute_batch("create table gen_metadata(idx integer, data blob);")
+                .unwrap();
             for idx in 0..count {
-                conn.execute("insert into gen_metadata values (?, ?)", rusqlite::params![idx, data.as_slice()]).unwrap();
+                conn.execute(
+                    "insert into gen_metadata values (?, ?)",
+                    rusqlite::params![idx, data.as_slice()],
+                )
+                .unwrap();
             }
         }
         std::fs::copy(roots[0].join("same.db"), roots[1].join("unique.db")).unwrap();
         let before: Vec<_> = roots.iter().map(|r| contents(r)).collect();
-        let mut parsed: Vec<_> = files(&roots).into_iter().map(|p| {
-            let events = parse_db(&p, &HashMap::new()).unwrap();
-            (p, events)
-        }).collect();
+        let mut parsed: Vec<_> = files(&roots)
+            .into_iter()
+            .map(|p| {
+                let events = parse_db(&p, &HashMap::new()).unwrap();
+                (p, events)
+            })
+            .collect();
         for _ in 0..2 {
             let events = merge(parsed.iter().map(|(p, e)| (p.as_path(), e.as_slice())));
             assert_eq!(events.len(), 4);
@@ -682,22 +772,32 @@ mod tests {
             assert_eq!(events.iter().map(|e| e.usage.total()).sum::<u64>(), 124);
             parsed.reverse();
         }
-        assert_eq!(roots.iter().map(|r| contents(r)).collect::<Vec<_>>(), before);
+        assert_eq!(
+            roots.iter().map(|r| contents(r)).collect::<Vec<_>>(),
+            before
+        );
     }
 
     #[test]
     fn duplicate_event_count_ties_choose_a_stable_path_instead_of_summing_tokens() {
         let event = |tokens| Event {
             tool: Tool::Agy,
+            fast: false,
             ts: 1,
             model: Arc::from("gemini"),
             session: Arc::from("same"),
             project: None,
-            usage: Usage { input: tokens, ..Usage::default() },
+            usage: Usage {
+                input: tokens,
+                ..Usage::default()
+            },
         };
         let legacy = [event(100)];
         let ide = [event(900)];
-        let paths = [Path::new("antigravity/conversations/same.db"), Path::new("antigravity-ide/conversations/same.db")];
+        let paths = [
+            Path::new("antigravity/conversations/same.db"),
+            Path::new("antigravity-ide/conversations/same.db"),
+        ];
         for files in [
             [(paths[0], legacy.as_slice()), (paths[1], ide.as_slice())],
             [(paths[1], ide.as_slice()), (paths[0], legacy.as_slice())],

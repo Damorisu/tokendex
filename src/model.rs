@@ -37,6 +37,7 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub cache_write_1h: u64,
 }
 
 impl Usage {
@@ -56,12 +57,14 @@ impl Usage {
         self.output = self.output.saturating_add(o.output);
         self.cache_read = self.cache_read.saturating_add(o.cache_read);
         self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub tool: Tool,
+    pub fast: bool,
     pub ts: i64,
     pub model: Arc<str>,
     pub session: Arc<str>,
@@ -145,6 +148,7 @@ mod tests {
             output: 1,
             cache_read: u64::MAX,
             cache_write: 1,
+            cache_write_1h: 0,
         };
         assert_eq!(usage.total(), u64::MAX);
         assert_eq!(usage.cache(), u64::MAX);
@@ -153,6 +157,7 @@ mod tests {
             output: u64::MAX,
             cache_read: 1,
             cache_write: u64::MAX,
+            cache_write_1h: 0,
         });
         assert_eq!(
             [

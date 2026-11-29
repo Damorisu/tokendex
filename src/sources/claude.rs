@@ -35,6 +35,13 @@ struct U {
     output_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+    speed: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
 }
 
 pub fn roots() -> Vec<PathBuf> {
@@ -195,6 +202,11 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
             output: u.output_tokens.unwrap_or(0),
             cache_read: u.cache_read_input_tokens.unwrap_or(0),
             cache_write: u.cache_creation_input_tokens.unwrap_or(0),
+            cache_write_1h: u
+                .cache_creation
+                .and_then(|c| c.ephemeral_1h_input_tokens)
+                .unwrap_or(0)
+                .min(u.cache_creation_input_tokens.unwrap_or(0)),
         };
         if usage.total() == 0 {
             continue;
@@ -212,6 +224,7 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
             key,
             Event {
                 tool: Tool::Claude,
+                fast: u.speed.as_deref() == Some("fast"),
                 ts,
                 model: Arc::from(model),
                 session,
@@ -225,6 +238,28 @@ fn parse_lines(text: &str, fallback_session: &Arc<str>, out: &mut Vec<(String, E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_ttl_and_fast_are_read_without_double_counting() {
+        let mut out = Vec::new();
+        parse_lines(
+            r#"{"type":"assistant","timestamp":"2026-11-30T00:00:00Z","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":100,"cache_read_input_tokens":30,"cache_creation":{"ephemeral_1h_input_tokens":40},"speed":"fast"}}}"#,
+            &Arc::from("session"),
+            &mut out,
+        );
+        let e = &out[0].1;
+        assert!(e.fast);
+        assert_eq!(e.usage.cache_write_1h, 40);
+        assert_eq!(e.usage.total(), 160);
+        out.clear();
+        parse_lines(
+            r#"{"type":"assistant","timestamp":"2026-11-30T00:00:00Z","message":{"usage":{"cache_creation_input_tokens":100}}}"#,
+            &Arc::from("session"),
+            &mut out,
+        );
+        assert_eq!(out[0].1.usage.cache_write_1h, 0);
+        assert!(!out[0].1.fast);
+    }
 
     #[test]
     fn official_limits_use_fixed_windows_and_the_observation_time() {
