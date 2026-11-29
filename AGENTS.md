@@ -23,6 +23,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 | `src/sources/{claude,codex,agy}.rs` | 도구별 로그 파서 |
 | `src/sources/pb.rs` | 스키마 없는 protobuf 읽기 (agy) |
 | `src/scan.rs` | 증분 스캐너: 파일 크기·mtime·inode를 기억하고 이어 쓴 줄만 읽는다 |
+| `src/pricing.rs` | 모델·UTC 적용일·프롬프트 구간별 API 정가와 이벤트 비용 환산 |
 | `src/stats.rs` | 집계 (기간별 합계, 5시간 창, 분당 토큰, 세션, 모델) |
 | `src/tui/` | ratatui 화면. `theme.rs`는 색, `draw.rs`는 배치 |
 | `src/fmt.rs` | 숫자·시간 표기 |
@@ -36,6 +37,10 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - **agy 사용량**: `~/.gemini/antigravity{-cli,}/conversations/*.db`의 `gen_metadata.data` protobuf 필드 1→17→2 (2=입력, 3=출력(=9+10), 5=캐시 읽기). 시각은 `last_step_index`가 가리키는 `steps.metadata` 필드 1의 Timestamp.
 - **agy 프로젝트**: `conversation_summaries.db`의 `workspace_uris`.
 - **agy 남은 양**: 로컬 파일에는 없다. `agy -p "/usage" --output-format json`이 턴·토큰을 쓰지 않고(새 대화도 안 생김) `command.data.groups[].buckets[]`의 `remaining_fraction`, `reset_time`을 돌려준다(약 7초). `gemini-5h`/`gemini-weekly`가 agy 본 한도이고, `3p-*`는 agy 안에서 쓰는 Claude/GPT 한도다. 60초마다 조회한다.
+
+- **API 정가 환산** (2026-11-30 확인): claude가 확정한 USD/100만 토큰 가격표를 `src/pricing.rs` 상수로 사용한다. 실제 구독 청구액이 아닌 API 정가 환산값이며, 가격 없는 모델의 토큰은 `unpriced_tokens`로 따로 세어 JSON에 남긴다. 모델별 UTC 적용일과 이벤트 프롬프트 크기 경계를 적용하고 Claude 캐시 쓰기 5분/1시간 TTL 및 fast 2배를 반영한다.
+- **가격 출처** (2026-11-30 확인): Anthropic <https://platform.claude.com/docs/en/about-claude/pricing>, OpenAI <https://developers.openai.com/api/docs/pricing>, Google <https://ai.google.dev/gemini-api/docs/pricing> 및 Gemini Hydrogen의 Vertex Global <https://cloud.google.com/vertex-ai/generative-ai/pricing>. `status=third-party`는 `gpt-5.4-mini`(<https://benchlm.ai>)와 `gpt-5.3-codex`(<https://litellm.ai>), `status=estimated`는 `gemini-4-argon-c`(Argon 단가), `gemini-3.8-flash-n`·`gemini-3.7-flash-control`(Flash 단가)이다. `codex-auto-review`·`unknown`과 표에 없는 모델은 가격 없음으로 둔다. Argon·Carbon·Argon C는 2026-12-01, Flash·Flash N·Flash Control은 2027-01-01에 프로모션 종료 단가를 적용한다.
+- **원화 환율** (2026-11-30 확인): 기본 `1335.4 KRW/USD`는 하나은행 2026-11-27 최종 고시 매매기준율(<https://www.kebhana.com/cont/mall/mall15/mall1501/index.jsp>)이다. `--krw-rate`가 `TOKENDEX_USD_KRW`보다 우선하며 허용 범위는 100~10000이다. 데모 기본값도 동일하다.
 
 ## 규칙
 
@@ -68,6 +73,19 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 
 ## 작업 기록
 
+### 2026-11-30 원화 환산 형상관리
+- 소스·테스트, README·공개 데모 PNG, 작업 기록을 성격별 커밋으로 나눠 origin main에 일반 push한다.
+- 공개 점검에서 작업 기록의 실제 금액 예시와 과거 실데이터 토큰 합계를 제거했다. 데모 이미지 3장을 직접 확인했으며 `.shots/`·`.runs/`와 backup 브랜치는 공개 대상에서 제외한다.
+- 형상관리 결과와 원격 HEAD 대조는 `.runs/git.out.md`에 남긴다.
+
+### 2026-11-30 API 정가 원화 환산
+- 사용자 지시: 정가 환산 가격을 세 도구의 모든 모델을 합쳐 원화로 보여 준다. 이어서 "전체 가격 하나만 `₩ 1,335.4` 형태로 보여 주고 나머지는 없애라."
+- 분담: agy가 OpenAI·Google 정가와 환율을 조사했고, claude가 Anthropic 가격과 주요 값을 확인해 가격표를 확정했다. codex가 `src/pricing.rs`(모델·적용일·프롬프트 구간별 단가, Claude 1시간 캐시 쓰기, fast 2배), 기간·도구·모델·세션 비용 집계, JSON `pricing`/`totals`, `--krw-rate`·`TOKENDEX_USD_KRW`를 구현했다. agy가 README를 고쳤다.
+- 화면: 헤더 큰 숫자 옆에 오늘 전체 합계 하나(`₩ 1,335.4` 형식)만 보인다. 카드·Top models·Sessions·7d/30d 금액은 사용자 지시로 뺐다. 가격 없는 모델의 토큰은 JSON `unpriced_tokens`에만 남는다.
+- 검증: 릴리스 빌드 경고 0개, 테스트 78개 통과(실데이터 성능 1개 무시). 독립 Python 계산과 오늘·7일의 토큰·USD 비용·가격 없는 토큰이 세 도구 모두 일치했다.
+- 스크린샷: 실데이터 `.shots/after-trim-{80x30,140x45}.png`, 공개 데모 `docs/images/{dashboard-140x45,dashboard-80x30,sessions-140x45}.png`(샌드박스 밖에서 변환).
+- 남은 문제: 기본 환율은 고정값이라 시간이 지나면 `--krw-rate`로 바꿔야 한다. Xcode 라이선스 미동의 상태라 `cc`·`git`이 막히는 셸이 있다. `DEVELOPER_DIR=/Library/Developer/CommandLineTools`를 주면 동작한다.
+
 ### 2026-11-29 형상관리 정리
 - README 축약, Rust·셸 주석 제거, `rebuild_at(now)` 기반 불안정 테스트 수정, 규칙·작업 기록을 성격별 커밋으로 나눴다.
 - 결정: `main`의 모든 커밋에서 `Co-Authored-By:` 줄만 제거하고 작성자·날짜·파일 내용·병합 구조가 보존됐음을 18개 커밋 모두에서 대조했다. 작업 기록의 옛 해시는 커밋 제목으로 대응시켜 갱신했고 `backup/real-screenshots`는 변경하거나 push하지 않는다.
@@ -85,13 +103,13 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - 공개 전 정리: 실데이터 스크린샷 커밋 2개를 `main` 히스토리에서 뺐다(`git filter-branch`). 원본은 로컬 `backup/real-screenshots`에만 있고 push하지 않는다. 원격의 첫 커밋은 `--allow-unrelated-histories`로 합쳤다.
 - 분담: codex는 `--demo`(결정적 가짜 데이터)와 `--view`, `shot.sh --demo`를 구현했다. agy는 README를 썼다(Mermaid 3개). codex가 첨부 이미지로 검증했다(개인정보·배치·색·Mermaid 통과, README 사실 수정).
 - 스크린샷: `docs/images/dashboard-140x45.png`, `dashboard-80x30.png`, `sessions-140x45.png`(모두 `--demo`).
-- orch 버그 수정(AI_DOC `bin/orch`, 미커밋): codex의 `-i <FILE>...`가 뒤의 지시문까지 이미지로 먹어 "No prompt provided"로 실패했다. 지시문 앞에 `--`를 넣었다.
+- orch 버그 수정(공통 `bin/orch`, 미커밋): codex의 `-i <FILE>...`가 뒤의 지시문까지 이미지로 먹어 "No prompt provided"로 실패했다. 지시문 앞에 `--`를 넣었다.
 - codex는 이번에도 `.git/index.lock` 권한 때문에 커밋하지 못했다. claude가 커밋하고 push했다.
 - 남은 판단: 패널 제목의 대비가 낮다(codex 지적).
 
 ### 2026-11-28
 - **공개 전 README·데모 검증 (verify)**: `docs/images/dashboard-140x45.png`, `docs/images/dashboard-80x30.png`, `docs/images/sessions-140x45.png`를 직접 열어 데모 프로젝트 5종만 표시되며 잘림·겹침·빈 패널·도구 색 혼동이 없음을 확인했다. 이미지 메타데이터와 README에서도 지정된 실제 프로젝트명·사용자명·홈 경로·이메일은 발견되지 않았다. README의 Rust 최소 버전을 현재 의존성이 요구하는 1.89+로 고치고, `--view`의 초기 live 화면 적용, 압축 로그 재파싱, 스캔 간격·통계 재계산·화면 갱신 주기를 코드에 맞췄다. Mermaid 3개는 육안 문법 검사를 통과했다(실제 GitHub 렌더·원격 설치는 미실행). 릴리스 빌드 경고 0개, 테스트 67개 통과·실데이터 성능 1개 무시, 데모 JSON·양쪽 단발 화면·CLI 예제·경로·diff 검사를 통과했다. README만 고쳐 이미지 재생성은 불필요하며 `src/demo.rs`와 PNG는 유지했다. 남은 판단 사항은 패널 제목·카드 도구명의 낮은 대비(약 1.89:1)이며 수정하지 않았다. 결과는 `.runs/verify.out.md`에 남겼고 커밋·push는 하지 않았다.
-- **공개 README 데모 모드 (demo)**: `--demo`가 스캐너·agy 조회에 진입하지 않고 고정 시드로 21일치 합성 데이터, 지정된 공개용 프로젝트·모델과 한도, live 세션 2개를 만들며 실행 중 사용량을 늘리도록 구현했다. `--view dashboard|sessions`를 추가하고, `shot.sh`의 실데이터 증거는 gitignore된 `.shots/`, 데모 PNG 3종만 `docs/images/`에 저장하도록 분리했다. agy 테스트 프로젝트 이름은 `my-app`으로 바꿨다. 릴리스 빌드 경고 0개·테스트 67개 통과(실데이터 성능 1개 무시), 데모 CLI의 JSON·단발 화면·SVG·agy 미호출 및 스크립트 저장 경로를 확인했다. `scripts/shot.sh --demo readme-check`의 PNG 변환은 샌드박스에서 실패했다. 원본 SVG는 `/var/folders/9n/f6y4b2x976ncw836php31l_r0000gn/T/tokendex-shot-readme-check.ZhriUj/dashboard-140x45.svg`, 같은 폴더의 `dashboard-80x30.svg`, `sessions-140x45.svg`에 보존했다. 세 화면을 임시 PNG로 열어 배치·그래프·한도를 확인했지만 대체 변환기의 일부 기호 손상으로 최종 증거에 쓰지 않는다. 요청한 커밋은 샌드박스가 `.git/index.lock` 생성을 차단하여 미커밋으로 남겼다. 남은 일은 claude의 원본 SVG→PNG 변환·커밋이며 판단이 필요한 구현 사항은 없다. README는 수정하지 않았다.
+- **공개 README 데모 모드 (demo)**: `--demo`가 스캐너·agy 조회에 진입하지 않고 고정 시드로 21일치 합성 데이터, 지정된 공개용 프로젝트·모델과 한도, live 세션 2개를 만들며 실행 중 사용량을 늘리도록 구현했다. `--view dashboard|sessions`를 추가하고, `shot.sh`의 실데이터 증거는 gitignore된 `.shots/`, 데모 PNG 3종만 `docs/images/`에 저장하도록 분리했다. agy 테스트 프로젝트 이름은 `my-app`으로 바꿨다. 릴리스 빌드 경고 0개·테스트 67개 통과(실데이터 성능 1개 무시), 데모 CLI의 JSON·단발 화면·SVG·agy 미호출 및 스크립트 저장 경로를 확인했다. `scripts/shot.sh --demo readme-check`의 PNG 변환은 샌드박스에서 실패했다. 원본 SVG는 `<임시 폴더>/dashboard-140x45.svg`, 같은 폴더의 `dashboard-80x30.svg`, `sessions-140x45.svg`에 보존했다. 세 화면을 임시 PNG로 열어 배치·그래프·한도를 확인했지만 대체 변환기의 일부 기호 손상으로 최종 증거에 쓰지 않는다. 요청한 커밋은 샌드박스가 `.git/index.lock` 생성을 차단하여 미커밋으로 남겼다. 남은 일은 claude의 원본 SVG→PNG 변환·커밋이며 판단이 필요한 구현 사항은 없다. README는 수정하지 않았다.
 - **화면 polish (미커밋, 기준 `9233323`)**
   - 큰 숫자 M을 가운데 꼭짓점이 보이는 5칸 글꼴로 수정하고, M·K·B의 모양과 숫자와의 구별을 회귀 테스트로 고정했다.
   - 최근 60분 그래프를 1분=1칸의 도구별 누적 막대로 교체했다. 일별 차트와 1/8 블록·fg/bg 렌더링을 공유하며, 좁은 화면은 최근 분만 표시하고 축도 보이는 범위에 맞춘다.
@@ -116,7 +134,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
   - 요구사항을 잘못 이해했다. 사용자는 계속 떠 있는 실시간 화면을 원했다.
 - **결정**
   - Claude 남은 양은 statusline이 남기는 `usage.json`에서 읽는다.
-  - Codex 집계는 누적 차이 방식으로 한다(Python 재현값 1,543,102,754와 일치).
+  - Codex 집계는 누적 차이 방식으로 한다(Python 독립 계산과 일치).
   - agy 남은 양은 `agy /usage`로 읽는다.
 - **v0.1이 만든 agy `-shm`/빈 `-wal` 225쌍**: 사용자가 삭제를 허락했지만, 확인해 보니 이미 없었다. agy가 DB를 열었다 닫을 때 SQLite가 스스로 정리한 것으로 보인다. `antigravity-ide/`의 4쌍은 IDE가 만든 것(08/30, 11/23)이라 두었다.
 - **스크린샷 증거 도입 (진행 중)**: 사용자 지시("에이전트끼리 잘 상의할 수 있도록 항상 스크린샷으로 증거를 남겨라"). codex가 `--screenshot`과 `scripts/shot.sh`를 만들고 있다. 같은 작업에서 빠져 있던 agy 출처 `~/.gemini/antigravity-ide/conversations`를 추가한다(같은 대화 ID 중복 제거).
