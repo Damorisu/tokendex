@@ -37,6 +37,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - **agy 사용량**: `~/.gemini/antigravity{-cli,}/conversations/*.db`의 `gen_metadata.data` protobuf 필드 1→17→2 (2=입력, 3=출력(=9+10), 5=캐시 읽기). 시각은 `last_step_index`가 가리키는 `steps.metadata` 필드 1의 Timestamp.
 - **agy 프로젝트**: `conversation_summaries.db`의 `workspace_uris`.
 - **agy 남은 양**: 로컬 파일에는 없다. `agy -p "/usage" --output-format json`이 턴·토큰을 쓰지 않고(새 대화도 안 생김) `command.data.groups[].buckets[]`의 `remaining_fraction`, `reset_time`을 돌려준다(약 7초). `gemini-5h`/`gemini-weekly`가 agy 본 한도이고, `3p-*`는 agy 안에서 쓰는 Claude/GPT 한도다. 60초마다 조회한다.
+- **agy 찾기와 조회 공유**: `agy`는 `PATH`에서 먼저 찾고, 없으면 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`에서 찾는다(Ghostty 셸 PATH에 homebrew가 없어 조회가 실패한 적이 있다). 조회 결과(원문)는 `dirs::cache_dir()/tokendex/agy-quota.json`에 두고 55초 안이면 모든 인스턴스가 재사용한다. 조회는 `agy-quota.lock`(OS 파일 잠금, 프로세스 종료 시 자동 해제)으로 한 인스턴스만 한다. `r`은 그 순간 이후에 쓰인 결과만 받는다.
 
 - **API 정가 환산** (2026-11-30 확인): claude가 확정한 USD/100만 토큰 가격표를 `src/pricing.rs` 상수로 사용한다. 실제 구독 청구액이 아닌 API 정가 환산값이며, 가격 없는 모델의 토큰은 `unpriced_tokens`로 따로 세어 JSON에 남긴다. 모델별 UTC 적용일과 이벤트 프롬프트 크기 경계를 적용하고 Claude 캐시 쓰기 5분/1시간 TTL 및 fast 2배를 반영한다.
 - **가격 출처** (2026-11-30 확인): Anthropic <https://platform.claude.com/docs/en/about-claude/pricing>, OpenAI <https://developers.openai.com/api/docs/pricing>, Google <https://ai.google.dev/gemini-api/docs/pricing> 및 Gemini Hydrogen의 Vertex Global <https://cloud.google.com/vertex-ai/generative-ai/pricing>. `status=third-party`는 `gpt-5.4-mini`(<https://benchlm.ai>)와 `gpt-5.3-codex`(<https://litellm.ai>), `status=estimated`는 `gemini-4-argon-c`(Argon 단가), `gemini-3.8-flash-n`·`gemini-3.7-flash-control`(Flash 단가)이다. `codex-auto-review`·`unknown`과 표에 없는 모델은 가격 없음으로 둔다. Argon·Carbon·Argon C는 2026-12-01, Flash·Flash N·Flash Control은 2027-01-01에 프로모션 종료 단가를 적용한다.
@@ -72,6 +73,15 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - **작업 기록은 이 파일의 「작업 기록」에 최신순으로 남긴다.** 날짜, 한 일, 결정, 남은 문제를 적는다.
 
 ## 작업 기록
+
+### 2026-12-04 agy 남은 양 표시 복구와 조회 공유
+- 사용자 보고: tokendex에 agy 남은 양이 뜨지 않고, `work`로 연 탭은 `tokendex --no-agy-quota`로 켜진다.
+- 원인 1: Ghostty 셸의 PATH에 `/opt/homebrew/bin`이 없어 `Command::new("agy")`가 실패했다(agy는 `/opt/homebrew/bin/agy`). 그 PATH로 실행해 `agy /usage failed`를 재현했다.
+- 원인 2: agent-synapse의 `scripts/work`가 이미 켜진 tokendex가 있으면 중복 조회를 피하려고 `--no-agy-quota`를 붙였다.
+- 수정: `src/sources/agy.rs`에 agy 위치 찾기(PATH → 알려진 설치 위치)와 인스턴스 간 공유 캐시·잠금을 넣었다. `r`(재스캔)은 강제 조회로 그 뒤에 쓰인 결과만 받는다. `scripts/work`의 분기는 agent-synapse에서 지웠다.
+- 검증: 릴리스 빌드 경고 0개, 테스트 84개 통과(실데이터 성능 1개 무시). 사용자 셸 PATH로 `--once` 정상 표시(첫 실행 5.3초, 캐시 재사용 0.4초), 동시에 3개 실행 시 agy 1회 실행, `--json`의 `quota_status`가 `ready`.
+- codex 검토: 낡은 잠금 삭제 경쟁을 OS 파일 잠금으로 제거하고 잠금 열기 실패 시 직접 조회·상대 PATH 절대경로화를 보완했다. 경고 오류화 릴리스 테스트 86개 통과·1개 무시, 릴리스 빌드 경고 0개, clippy 기존 경고 5종(신규 0), diff 검사·무주석 확인 통과. `.shots/after-agy-path-{80x30,140x45}.png`를 직접 확인했으며 판단 필요 항목은 없다.
+- 남은 문제: 이미 떠 있는 tokendex 프로세스는 옛 바이너리다. 다시 켜야 반영된다.
 
 ### 2026-11-30 원화 환산 형상관리
 - 소스·테스트, README·공개 데모 PNG, 작업 기록을 성격별 커밋으로 나눠 origin main에 일반 push한다.
