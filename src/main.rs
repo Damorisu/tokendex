@@ -39,7 +39,7 @@ SOURCES
           ~/.claude/usage.json                 (official 5h / 7d limits)
   codex   ~/.codex/sessions, archived_sessions   (CODEX_HOME)
   agy     ~/.gemini/antigravity{-cli,-ide,}/conversations/*.db  (read without touching agy's files)
-          agy -p /usage --output-format json   (official limits, every 60s)
+          agy -p /usage --output-format json   (official limits, every 60s, shared)
 ";
 
 fn die(msg: &str) -> ! {

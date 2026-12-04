@@ -291,31 +291,37 @@ impl App {
 }
 
 fn spawn_quota_worker(tx: Sender<Msg>) -> QuotaWorker {
-    spawn_quota_worker_with(tx, Duration::from_secs(60), |stopping| {
-        agy::query_quota_until(Duration::from_secs(30), || stopping.load(Ordering::Relaxed))
+    spawn_quota_worker_with(tx, Duration::from_secs(60), |stopping, forced| {
+        agy::query_quota_until(Duration::from_secs(30), forced, || {
+            stopping.load(Ordering::Relaxed)
+        })
     })
 }
 
 fn spawn_quota_worker_with(
     tx: Sender<Msg>,
     interval: Duration,
-    mut query: impl FnMut(&AtomicBool) -> Option<QuotaSnapshot> + Send + 'static,
+    mut query: impl FnMut(&AtomicBool, bool) -> Option<QuotaSnapshot> + Send + 'static,
 ) -> QuotaWorker {
     let (wake, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let handle = std::thread::spawn(move || {
+        let mut forced = false;
         while !stopping.load(Ordering::Relaxed) {
             let started = Instant::now();
-            let result = query(&stopping);
+            let result = query(&stopping, forced);
             if stopping.load(Ordering::Relaxed) || tx.send(Msg::Quota(result)).is_err() {
                 return;
             }
-            match rx.recv_timeout(interval.saturating_sub(started.elapsed())) {
-                Ok(()) => while rx.try_recv().is_ok() {},
-                Err(RecvTimeoutError::Timeout) => {}
+            forced = match rx.recv_timeout(interval.saturating_sub(started.elapsed())) {
+                Ok(()) => {
+                    while rx.try_recv().is_ok() {}
+                    true
+                }
+                Err(RecvTimeoutError::Timeout) => false,
                 Err(RecvTimeoutError::Disconnected) => return,
-            }
+            };
         }
     });
     QuotaWorker {
@@ -519,7 +525,7 @@ mod tests {
     #[test]
     fn quota_worker_polls_immediately_on_schedule_and_on_rescan_without_running_agy() {
         let (tx, rx) = mpsc::channel();
-        let worker = spawn_quota_worker_with(tx, Duration::from_millis(40), |_| None);
+        let worker = spawn_quota_worker_with(tx, Duration::from_millis(40), |_, _| None);
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Msg::Quota(None)
@@ -531,11 +537,16 @@ mod tests {
         drop(worker);
 
         let (tx, rx) = mpsc::channel();
-        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), |_| None);
+        let (seen, forced) = mpsc::channel();
+        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), move |_, force| {
+            seen.send(force).unwrap();
+            None
+        });
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Msg::Quota(None)
         ));
+        assert_eq!(forced.recv_timeout(Duration::from_secs(1)), Ok(false));
         let (scan, scans) = mpsc::channel();
         let wake = Wake {
             scan,
@@ -548,13 +559,14 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Msg::Quota(None)
         ));
+        assert_eq!(forced.recv_timeout(Duration::from_secs(1)), Ok(true));
     }
 
     #[test]
     fn quota_worker_cancels_an_in_flight_query_on_drop() {
         let (tx, _) = mpsc::channel();
         let (started, ready) = mpsc::channel();
-        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), move |stopping| {
+        let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), move |stopping, _| {
             started.send(()).unwrap();
             while !stopping.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));

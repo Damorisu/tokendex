@@ -46,7 +46,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 | Key | Scope | Action |
 | --- | --- | --- |
 | `q` / `Esc` / `Ctrl-C` / `F10` | Global | Quit |
-| `r` / `F5` | Global | Rescan logs and refresh `agy /usage` |
+| `r` / `F5` | Global | Rescan logs and run a fresh `agy /usage` |
 | `←` / `→` or `[` / `]` (`F2` next) | Global | Step date range (`7`–`90` days) |
 | `Tab` / `Shift-Tab` / `F4` | Global | Toggle Dashboard and Sessions |
 | `?` / `h` / `F1` | Global | Open help overlay |
@@ -82,6 +82,8 @@ flowchart LR
     LOG["Window Tokens + 5m Burn Rate"] --> EST
     EST --> CARD["Tool Cards (% left, ETA, alerts)"]
 ```
+
+`agy` is looked up on `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. Running instances share one `agy /usage` result through the user cache directory (`tokendex/agy-quota.json`, reused for 55 seconds), so several dashboards poll `agy` only once.
 
 Claude remaining limits require configuring your Claude Code `statusLine` command to write rate-limit snapshots to `~/.claude/usage.json` (or `$CLAUDE_CONFIG_DIR/usage.json`).
 

@@ -6,11 +6,12 @@ use crate::model::{
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuotaSnapshot {
@@ -28,7 +29,7 @@ pub enum QuotaState {
 impl QuotaState {
     pub fn once(enabled: bool) -> Self {
         if enabled {
-            Self::Finished(query_quota(Duration::from_secs(20)))
+            Self::Finished(query_quota_until(Duration::from_secs(20), false, || false))
         } else {
             Self::Off
         }
@@ -47,18 +48,160 @@ impl QuotaState {
     }
 }
 
-pub fn query_quota(timeout: Duration) -> Option<QuotaSnapshot> {
-    query_quota_until(timeout, || false)
+const QUOTA_FRESH: Duration = Duration::from_secs(55);
+
+pub fn query_quota_until(
+    timeout: Duration,
+    forced: bool,
+    cancelled: impl Fn() -> bool,
+) -> Option<QuotaSnapshot> {
+    let deadline = Instant::now() + timeout;
+    let not_before = if forced {
+        SystemTime::now()
+    } else {
+        UNIX_EPOCH
+    };
+    let fetch = || {
+        fetch_quota_text(
+            deadline.saturating_duration_since(Instant::now()),
+            &cancelled,
+        )
+    };
+    match dirs::cache_dir() {
+        Some(dir) => shared_quota(
+            &dir.join("tokendex"),
+            deadline,
+            not_before,
+            &cancelled,
+            fetch,
+        ),
+        None => fetch().and_then(|text| parse_quota(&text, chrono::Local::now().timestamp())),
+    }
 }
 
-pub fn query_quota_until(timeout: Duration, cancelled: impl Fn() -> bool) -> Option<QuotaSnapshot> {
+fn fetch_quota_text(timeout: Duration, cancelled: impl Fn() -> bool) -> Option<String> {
+    let agy = find_agy(std::env::var_os("PATH"), &known_agy())?;
     let dir = TempDir::new().ok()?;
-    let mut command = Command::new("agy");
+    let mut command = Command::new(agy);
     command
         .arg("--log-file")
         .arg(dir.path().join("agy.log"))
         .args(["-p", "/usage", "--output-format", "json"]);
     run_quota_command_in(command, &dir, timeout, cancelled)
+}
+
+fn known_agy() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/opt/homebrew/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+        home().join(".local/bin/agy"),
+    ]
+}
+
+fn find_agy(path: Option<OsString>, known: &[PathBuf]) -> Option<PathBuf> {
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("agy"))
+        .chain(known.iter().cloned())
+        .find(|candidate| is_executable(candidate))
+        .and_then(|candidate| std::path::absolute(candidate).ok())
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn shared_quota(
+    dir: &Path,
+    deadline: Instant,
+    not_before: SystemTime,
+    cancelled: impl Fn() -> bool,
+    mut fetch: impl FnMut() -> Option<String>,
+) -> Option<QuotaSnapshot> {
+    let parse_keeping_text =
+        |text: String| parse_quota(&text, chrono::Local::now().timestamp()).map(|s| (s, text));
+    if std::fs::create_dir_all(dir).is_err() {
+        return fetch()
+            .and_then(parse_keeping_text)
+            .map(|(snapshot, _)| snapshot);
+    }
+    let cache = dir.join("agy-quota.json");
+    let lock = dir.join("agy-quota.lock");
+    loop {
+        if let Some(snapshot) = fresh_quota(&cache, not_before) {
+            return Some(snapshot);
+        }
+        if cancelled() || Instant::now() >= deadline {
+            return None;
+        }
+        let held = match QuotaLock::acquire(&lock) {
+            Ok(held) => held,
+            Err(_) => {
+                return fetch()
+                    .and_then(parse_keeping_text)
+                    .map(|(snapshot, _)| snapshot);
+            }
+        };
+        if let Some(_held) = held {
+            if let Some(snapshot) = fresh_quota(&cache, not_before) {
+                return Some(snapshot);
+            }
+            let (snapshot, text) = fetch().and_then(parse_keeping_text)?;
+            store_quota(&cache, &text);
+            return Some(snapshot);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn fresh_quota(cache: &Path, not_before: SystemTime) -> Option<QuotaSnapshot> {
+    let modified = cache.metadata().ok()?.modified().ok()?;
+    if modified < not_before || modified.elapsed().ok()? > QUOTA_FRESH {
+        return None;
+    }
+    let text = std::fs::read_to_string(cache).ok()?;
+    let ts = i64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    parse_quota(&text, ts)
+}
+
+fn store_quota(cache: &Path, text: &str) {
+    let tmp = cache.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+struct QuotaLock(std::fs::File);
+
+impl QuotaLock {
+    fn acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for QuotaLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +212,7 @@ fn run_quota_command(
 ) -> Option<QuotaSnapshot> {
     let dir = TempDir::new().ok()?;
     run_quota_command_in(command, &dir, timeout, cancelled)
+        .and_then(|text| parse_quota(&text, chrono::Local::now().timestamp()))
 }
 
 fn run_quota_command_in(
@@ -76,7 +220,7 @@ fn run_quota_command_in(
     dir: &TempDir,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
-) -> Option<QuotaSnapshot> {
+) -> Option<String> {
     if cancelled() {
         return None;
     }
@@ -116,7 +260,7 @@ fn run_quota_command_in(
     if text.len() > 1_048_576 {
         return None;
     }
-    parse_quota(&text, chrono::Local::now().timestamp())
+    Some(text)
 }
 
 pub fn parse_quota(text: &str, ts: i64) -> Option<QuotaSnapshot> {
@@ -564,6 +708,312 @@ mod quota_tests {
             assert_eq!(data.agy_quota_status, expected);
         }
         assert!(matches!(QuotaState::once(false), QuotaState::Off));
+    }
+
+    fn set_age(path: &Path, seconds: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[cfg(unix)]
+    fn executable(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("agy");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_is_found_on_path_first_then_in_known_install_dirs() {
+        let (on_path, brew, empty) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let brew_agy = executable(brew.path());
+        let known = [empty.path().join("agy"), brew_agy.clone()];
+        let without = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(
+            find_agy(Some(without.clone()), &known),
+            Some(brew_agy.clone())
+        );
+        assert_eq!(find_agy(None, &known), Some(brew_agy));
+        let path_agy = executable(on_path.path());
+        let with = std::env::join_paths([empty.path(), on_path.path()]).unwrap();
+        assert_eq!(find_agy(Some(with), &known), Some(path_agy));
+        std::fs::write(empty.path().join("agy"), "").unwrap();
+        assert_eq!(find_agy(Some(without), &[empty.path().join("agy")]), None);
+    }
+
+    #[test]
+    fn shared_quota_fetches_once_and_reuses_the_fresh_cache() {
+        let dir = TempDir::new().unwrap();
+        let mut calls = 0;
+        let first = shared_quota(
+            dir.path(),
+            soon(),
+            UNIX_EPOCH,
+            || false,
+            || {
+                calls += 1;
+                Some(QUOTA.to_string())
+            },
+        )
+        .unwrap();
+        let second = shared_quota(
+            dir.path(),
+            soon(),
+            UNIX_EPOCH,
+            || false,
+            || {
+                calls += 1;
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first.gemini.primary, second.gemini.primary);
+        assert_eq!(
+            first.third_party.map(|t| t.primary),
+            second.third_party.map(|t| t.primary)
+        );
+        assert!(
+            QuotaLock::acquire(&dir.path().join("agy-quota.lock"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn concurrent_queries_fetch_once() {
+        let dir = TempDir::new().unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        shared_quota(
+                            dir.path(),
+                            soon(),
+                            UNIX_EPOCH,
+                            || false,
+                            || {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(100));
+                                Some(QUOTA.to_string())
+                            },
+                        )
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert!(handle.join().unwrap().is_some());
+            }
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cache_and_lock_write_failures_still_return_fetched_quota() {
+        let dir = TempDir::new().unwrap();
+        let cache = dir.path().join("agy-quota.json");
+        std::fs::create_dir(&cache).unwrap();
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || false,
+                || Some(QUOTA.to_string())
+            )
+            .is_some()
+        );
+        assert!(
+            QuotaLock::acquire(&dir.path().join("agy-quota.lock"))
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(dir.path().join("agy-quota.lock")).unwrap();
+        std::fs::create_dir(dir.path().join("agy-quota.lock")).unwrap();
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || false,
+                || Some(QUOTA.to_string())
+            )
+            .is_some()
+        );
+        assert!(
+            !cache
+                .with_extension(format!("{}.tmp", std::process::id()))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn stale_cache_is_refetched_and_a_failed_fetch_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let cache = dir.path().join("agy-quota.json");
+        std::fs::write(&cache, QUOTA).unwrap();
+        set_age(&cache, 120);
+        let mut calls = 0;
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || false,
+                || {
+                    calls += 1;
+                    None
+                }
+            )
+            .is_none()
+        );
+        assert!(fresh_quota(&cache, UNIX_EPOCH).is_none());
+        assert!(
+            QuotaLock::acquire(&dir.path().join("agy-quota.lock"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || false,
+                || {
+                    calls += 1;
+                    Some(QUOTA.to_string())
+                }
+            )
+            .is_some()
+        );
+        assert_eq!(calls, 2);
+        assert!(fresh_quota(&cache, UNIX_EPOCH).is_some());
+    }
+
+    #[test]
+    fn a_forced_query_ignores_a_cache_written_before_it_started() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("agy-quota.json"), QUOTA).unwrap();
+        set_age(&dir.path().join("agy-quota.json"), 1);
+        let mut calls = 0;
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                SystemTime::now(),
+                || false,
+                || {
+                    calls += 1;
+                    Some(QUOTA.to_string())
+                }
+            )
+            .is_some()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn waiting_instance_uses_the_cache_written_by_the_lock_holder() {
+        let dir = TempDir::new().unwrap();
+        let (lock, cache) = (
+            dir.path().join("agy-quota.lock"),
+            dir.path().join("agy-quota.json"),
+        );
+        let held = QuotaLock::acquire(&lock).unwrap().unwrap();
+        let holder = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(&cache, QUOTA).unwrap();
+                drop(held);
+            })
+        };
+        let mut calls = 0;
+        let got = shared_quota(
+            dir.path(),
+            soon(),
+            UNIX_EPOCH,
+            || false,
+            || {
+                calls += 1;
+                None
+            },
+        );
+        holder.join().unwrap();
+        assert!(got.is_some());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn a_live_lock_waits_until_deadline_or_cancel_and_an_abandoned_lock_is_reused() {
+        let dir = TempDir::new().unwrap();
+        let lock = dir.path().join("agy-quota.lock");
+        let held = QuotaLock::acquire(&lock).unwrap().unwrap();
+        let mut calls = 0;
+        let start = Instant::now();
+        assert!(
+            shared_quota(
+                dir.path(),
+                start + Duration::from_millis(300),
+                UNIX_EPOCH,
+                || false,
+                || {
+                    calls += 1;
+                    None
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(300)
+                && start.elapsed() < Duration::from_secs(2)
+        );
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || true,
+                || {
+                    calls += 1;
+                    None
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(calls, 0);
+        drop(held);
+        set_age(&lock, 120);
+        assert!(
+            shared_quota(
+                dir.path(),
+                soon(),
+                UNIX_EPOCH,
+                || false,
+                || {
+                    calls += 1;
+                    Some(QUOTA.to_string())
+                }
+            )
+            .is_some()
+        );
+        assert_eq!(calls, 1);
+        assert!(QuotaLock::acquire(&lock).unwrap().is_some());
     }
 
     #[cfg(unix)]
