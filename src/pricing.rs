@@ -48,6 +48,13 @@ const PRICES: &[Price] = &[
         over: [0.0, 0.0, 0.0, 0.0, 0.0],
     },
     Price {
+        model: "claude-opus-5-6",
+        from: "-",
+        rates: [4.0, 0.2, 5.0, 8.0, 20.0],
+        threshold: 0,
+        over: [0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    Price {
         model: "claude-opus-5-5",
         from: "-",
         rates: [4.0, 0.2, 5.0, 8.0, 20.0],
@@ -79,6 +86,13 @@ const PRICES: &[Price] = &[
         model: "claude-opus-4-6",
         from: "-",
         rates: [5.0, 0.5, 6.25, 10.0, 25.0],
+        threshold: 0,
+        over: [0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    Price {
+        model: "claude-sonnet-5-6",
+        from: "-",
+        rates: [2.0, 0.1, 2.5, 4.0, 10.0],
         threshold: 0,
         over: [0.0, 0.0, 0.0, 0.0, 0.0],
     },
@@ -116,6 +130,13 @@ const PRICES: &[Price] = &[
         rates: [1.0, 0.1, 1.25, 2.0, 5.0],
         threshold: 0,
         over: [0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    Price {
+        model: "gpt-6.3-astra",
+        from: "-",
+        rates: [8.0, 0.4, 10.0, 10.0, 40.0],
+        threshold: 272000,
+        over: [16.0, 0.8, 20.0, 20.0, 60.0],
     },
     Price {
         model: "gpt-6.2-astra",
@@ -172,6 +193,13 @@ const PRICES: &[Price] = &[
         rates: [4.0, 0.4, 5.0, 5.0, 20.0],
         threshold: 272000,
         over: [8.0, 0.8, 10.0, 10.0, 30.0],
+    },
+    Price {
+        model: "gpt-5.6-sol",
+        from: "2026-12-25",
+        rates: [5.0, 0.5, 6.25, 6.25, 30.0],
+        threshold: 272000,
+        over: [10.0, 1.0, 12.5, 12.5, 45.0],
     },
     Price {
         model: "gpt-5.6-terra",
@@ -412,7 +440,7 @@ mod tests {
         }
         for name in [
             "gpt-5.4-mini-extra",
-            "claude-opus-5-6",
+            "claude-opus-5-7",
             "codex-auto-review",
             "unknown",
         ] {
@@ -447,12 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn promotions_end_on_the_utc_effective_date() {
-        let before = Utc
-            .with_ymd_and_hms(2026, 11, 30, 23, 59, 59)
-            .unwrap()
-            .timestamp();
-        assert_eq!(lookup("gemini-4-argon", before).unwrap().rates[0], 2.0);
-        assert_eq!(lookup("gemini-4-argon", before + 1).unwrap().rates[0], 4.0);
+    fn prices_change_on_the_utc_effective_date() {
+        for (model, month, day, old, new) in [
+            ("gemini-4-argon", 11, 30, 2.0, 4.0),
+            ("gpt-5.6-sol", 12, 24, 4.0, 5.0),
+        ] {
+            let last = Utc.with_ymd_and_hms(2026, month, day, 23, 59, 59);
+            let last = last.unwrap().timestamp();
+            assert_eq!(lookup(model, last).unwrap().rates[0], old);
+            assert_eq!(lookup(model, last + 1).unwrap().rates[0], new);
+        }
     }
 }
