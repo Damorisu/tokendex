@@ -129,6 +129,7 @@ impl WindowStats {
         if self.used_percent >= 1.0 {
             self.remaining_tokens = self
                 .tokens
+                .filter(|&tokens| tokens > 0)
                 .map(|tokens| tokens as f64 / self.used_percent * (100.0 - self.used_percent));
             self.eta_minutes = self
                 .remaining_tokens
@@ -651,6 +652,35 @@ mod tests {
         assert_eq!(r.tools[0].windows[0].unwrap().eta_minutes, None);
         assert_eq!(r.tools[0].windows[1].unwrap().tokens, None);
         assert_eq!(r.tools[0].windows[1].unwrap().remaining_tokens, None);
+    }
+
+    #[test]
+    fn use_that_happened_only_elsewhere_gives_no_estimate_instead_of_zero() {
+        let now = Local::now().timestamp();
+        let window = |window_minutes| {
+            Some(RateWindow {
+                used_percent: 10.0,
+                window_minutes,
+                resets_at: Some(now + 60),
+            })
+        };
+        let c = Collected {
+            events: vec![event(Tool::Codex, now - 3600, 100)],
+            limits: [
+                None,
+                Some(RateSnapshot {
+                    ts: now,
+                    primary: window(30),
+                    secondary: window(300),
+                }),
+                None,
+            ],
+            ..Collected::default()
+        };
+        let [primary, secondary] = build(&c, 7, now).tools[1].windows.map(Option::unwrap);
+        assert_eq!(primary.tokens, Some(0));
+        assert_eq!(primary.remaining_tokens, None);
+        assert_eq!(secondary.remaining_tokens, Some(900.0));
     }
 
     #[test]

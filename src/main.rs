@@ -21,12 +21,13 @@ OPTIONS
   -d, --days <N>      initial range: 7, 14, 30, 60 or 90 (default 14)
       --krw-rate <RATE>  KRW per USD (100–10000; TOKENDEX_USD_KRW, default 1335.4)
       --json          print one snapshot as JSON and exit
-      --demo          use synthetic data only (no logs or agy commands)
+      --demo          use synthetic data only (no logs, agy or codex commands)
       --once          print one frame as plain text and exit (like top -b)
       --screenshot <FILE.svg>  save one frame as SVG and exit
       --size <WxH>    frame size for --once/--screenshot (default 120x40)
       --view <VIEW>   dashboard or sessions (default dashboard)
       --no-agy-quota  disable agy /usage (also TOKENDEX_NO_AGY_QUOTA=1)
+      --no-codex-quota  disable codex app-server (also TOKENDEX_NO_CODEX_QUOTA=1)
   -h, --help          show this help
   -V, --version       show version
 
@@ -38,6 +39,7 @@ SOURCES
   claude  ~/.claude/projects/**/*.jsonl          (CLAUDE_CONFIG_DIR)
           ~/.claude/usage.json                 (official 5h / 7d limits)
   codex   ~/.codex/sessions, archived_sessions   (CODEX_HOME)
+          codex app-server                     (official limits, every 60s, shared)
   agy     ~/.gemini/antigravity{-cli,-ide,}/conversations/*.db  (read without touching agy's files)
           agy -p /usage --output-format json   (official limits, every 60s, shared)
 ";
@@ -76,7 +78,9 @@ fn main() {
     let mut view = tui::View::Dashboard;
     let mut screenshot = None;
     let mut size = None;
-    let mut agy_quota = std::env::var_os("TOKENDEX_NO_AGY_QUOTA").is_none_or(|v| v != "1");
+    let allowed = |name| std::env::var_os(name).is_none_or(|v| v != "1");
+    let mut agy_quota = allowed("TOKENDEX_NO_AGY_QUOTA");
+    let mut codex_quota = allowed("TOKENDEX_NO_CODEX_QUOTA");
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -120,6 +124,7 @@ fn main() {
                 );
             }
             "--no-agy-quota" => agy_quota = false,
+            "--no-codex-quota" => codex_quota = false,
             "-r" | "--refresh" => {
                 refresh = args
                     .next()
@@ -154,7 +159,7 @@ fn main() {
     }
     if json {
         let now = chrono::Local::now().timestamp();
-        let data = scan::Source::once(demo, agy_quota, now);
+        let data = scan::Source::once(demo, agy_quota, codex_quota, now);
         let now = if demo {
             now
         } else {
@@ -173,6 +178,7 @@ fn main() {
             refresh: Duration::from_secs(refresh),
             days,
             agy_quota,
+            codex_quota,
             demo,
             view,
         };
@@ -194,6 +200,7 @@ fn main() {
         refresh: Duration::from_secs(refresh),
         days,
         agy_quota,
+        codex_quota,
         demo,
         view,
     }) {

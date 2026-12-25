@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub enum Source {
     Local(Scanner),
@@ -34,14 +34,27 @@ impl Source {
         }
     }
 
-    pub fn once(demo: bool, agy_quota: bool, now: i64) -> Collected {
-        let mut source = Self::new(demo, now);
-        source.refresh(now);
-        let mut data = source.collect();
-        if !demo {
-            agy::QuotaState::once(agy_quota).apply(&mut data);
+    pub fn once(demo: bool, agy_quota: bool, codex_quota: bool, now: i64) -> Collected {
+        let scan = || {
+            let mut source = Self::new(demo, now);
+            source.refresh(now);
+            source.collect()
+        };
+        if demo {
+            return scan();
         }
-        data
+        std::thread::scope(|scope| {
+            let agy = scope.spawn(|| agy::QuotaState::once(agy_quota));
+            let codex = scope.spawn(|| {
+                let ask = || codex::query_limits_until(Duration::from_secs(20), false, || false);
+                codex_quota.then(ask).flatten()
+            });
+            let mut data = scan();
+            let agy = agy.join().unwrap_or(agy::QuotaState::Finished(None));
+            agy.apply(&mut data);
+            codex::show_live(codex.join().unwrap_or_default(), &mut data);
+            data
+        })
     }
 }
 

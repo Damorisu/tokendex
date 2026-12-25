@@ -1,11 +1,16 @@
-use super::{LineCursor, home, lossy, read_new_lines};
+use super::quota::{self, Shelf};
+use super::{LineCursor, TempDir, home, lossy, read_new_lines};
 use crate::model::{
-    Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name,
+    Collected, Event, RateSnapshot, RateWindow, Tool, Usage, contains, parse_ts, project_name,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 #[derive(Deserialize)]
@@ -105,6 +110,158 @@ impl Win {
                 .or_else(|| self.resets_in_seconds.and_then(|s| ts.checked_add(s))),
         })
     }
+}
+
+const QUESTIONS: &str = concat!(
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tokendex","title":"tokendex","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    "\"}}}\n",
+    r#"{"method":"initialized"}"#,
+    "\n",
+    r#"{"id":2,"method":"account/rateLimits/read"}"#,
+    "\n"
+);
+const ANSWER_ID: u64 = 2;
+const MAX_ANSWERS: u64 = 1 << 20;
+const FAREWELL: Duration = Duration::from_secs(1);
+const SHELF: Shelf<RateSnapshot> = Shelf {
+    name: "codex-quota",
+    parse: parse_answer,
+};
+
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<u64>,
+    method: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    result: Option<Rates>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rates {
+    rate_limits: Option<LiveLimits>,
+    rate_limits_by_limit_id: Option<HashMap<String, LiveLimits>>,
+}
+
+#[derive(Deserialize)]
+struct LiveLimits {
+    primary: Option<LiveWin>,
+    secondary: Option<LiveWin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveWin {
+    used_percent: f64,
+    window_duration_mins: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+impl LiveWin {
+    fn to_window(&self) -> Option<RateWindow> {
+        (0.0..=100.0)
+            .contains(&self.used_percent)
+            .then_some(RateWindow {
+                used_percent: self.used_percent,
+                window_minutes: self.window_duration_mins.unwrap_or(0),
+                resets_at: self.resets_at,
+            })
+    }
+}
+
+pub fn query_limits_until(
+    timeout: Duration,
+    forced: bool,
+    cancelled: impl Fn() -> bool,
+) -> Option<RateSnapshot> {
+    quota::query(SHELF, timeout, forced, &cancelled, |left| {
+        let path = std::env::var_os("PATH");
+        let codex = quota::find_program("codex", path, &quota::known("codex"))?;
+        let mut command = Command::new(codex);
+        command.args(["app-server", "--disable", "plugins"]);
+        ask_limits(command, left, &cancelled)
+    })
+}
+
+pub fn show_live(live: Option<RateSnapshot>, data: &mut Collected) {
+    let shown = &mut data.limits[Tool::Codex.idx()];
+    if live.is_some_and(|live| shown.is_none_or(|shown| live.ts >= shown.ts)) {
+        *shown = live;
+    }
+}
+
+fn ask_limits(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let dir = TempDir::new().ok()?;
+    let mut child = command
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let (tell, told) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let lines = BufReader::new(stdout.take(MAX_ANSWERS)).lines();
+            for line in lines.map_while(Result::ok) {
+                if tell.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let asked = child
+        .stdin
+        .as_mut()
+        .is_some_and(|stdin| stdin.write_all(QUESTIONS.as_bytes()).is_ok());
+    let mut answer = None;
+    while asked && answer.is_none() && !cancelled() && Instant::now() < deadline {
+        match told.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) if is_answer(&line) => answer = Some(line),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(child.stdin.take());
+    let patience = Instant::now() + FAREWELL;
+    while answer.is_some() && Instant::now() < patience {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    answer
+}
+
+fn is_answer(line: &str) -> bool {
+    serde_json::from_str::<Envelope>(line)
+        .is_ok_and(|line| line.id == Some(ANSWER_ID) && line.method.is_none())
+}
+
+fn parse_answer(text: &str, ts: i64) -> Option<RateSnapshot> {
+    let rates = serde_json::from_str::<Answer>(text).ok()?.result?;
+    let own = rates
+        .rate_limits_by_limit_id
+        .and_then(|mut all| all.remove("codex"));
+    let limits = own.or(rates.rate_limits)?;
+    let window = |win: Option<LiveWin>| win.and_then(|win| win.to_window());
+    let (primary, secondary) = (window(limits.primary), window(limits.secondary));
+    (primary.is_some() || secondary.is_some()).then_some(RateSnapshot {
+        ts,
+        primary,
+        secondary,
+    })
 }
 
 pub fn roots() -> Vec<PathBuf> {
@@ -331,6 +488,114 @@ mod tests {
         assert_eq!(window.to_window(1).unwrap().resets_at, Some(42));
         window.resets_at = None;
         assert_eq!(window.to_window(1).unwrap().resets_at, None);
+    }
+
+    const ANSWER: &str = r#"{"id":2,"result":{"rateLimits":{"limitId":"other","primary":{"usedPercent":99,"windowDurationMins":300,"resetsAt":1},"secondary":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":6,"windowDurationMins":300,"resetsAt":1800},"secondary":{"usedPercent":79.5,"windowDurationMins":10080,"resetsAt":null}}}}}"#;
+
+    #[test]
+    fn a_live_answer_tells_the_limits_of_codex_itself() {
+        let window = |used_percent, window_minutes, resets_at| {
+            Some(RateWindow {
+                used_percent,
+                window_minutes,
+                resets_at,
+            })
+        };
+        let told = parse_answer(ANSWER, 7).unwrap();
+        assert_eq!(told.ts, 7);
+        assert_eq!(told.primary, window(6.0, 300, Some(1800)));
+        assert_eq!(told.secondary, window(79.5, 10080, None));
+        let plain = ANSWER.replace("\"codex\":{", "\"else\":{");
+        let told = parse_answer(&plain, 7).unwrap();
+        assert_eq!(told.primary, window(99.0, 300, Some(1)));
+        assert_eq!(told.secondary, None);
+        let odd = ANSWER.replace("\"usedPercent\":6,", "\"usedPercent\":-1,");
+        assert_eq!(parse_answer(&odd, 7).unwrap().primary, None);
+        for none in [
+            r#"{"id":2,"error":{"code":-32600,"message":"not signed in"}}"#,
+            r#"{"id":2,"result":{"rateLimits":{"primary":null,"secondary":null}}}"#,
+            r#"{"id":2,"result":{}}"#,
+            "",
+        ] {
+            assert_eq!(parse_answer(none, 7), None);
+        }
+    }
+
+    #[test]
+    fn the_newer_of_the_logged_and_the_live_limits_is_shown() {
+        let at = |ts| RateSnapshot {
+            ts,
+            primary: None,
+            secondary: None,
+        };
+        let shown = |logged: Option<i64>, live: Option<i64>| {
+            let mut data = Collected::default();
+            data.limits[Tool::Codex.idx()] = logged.map(at);
+            show_live(live.map(at), &mut data);
+            assert!(data.limits[Tool::Claude.idx()].is_none());
+            data.limits[Tool::Codex.idx()].map(|snapshot| snapshot.ts)
+        };
+        assert_eq!(shown(Some(1), Some(2)), Some(2));
+        assert_eq!(shown(Some(3), Some(2)), Some(3));
+        assert_eq!(shown(Some(1), None), Some(1));
+        assert_eq!(shown(None, Some(2)), Some(2));
+        assert_eq!(shown(None, None), None);
+    }
+
+    #[cfg(unix)]
+    fn stand_in(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.env("ANSWER", ANSWER).args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limits_are_asked_in_order_and_other_lines_are_passed_over() {
+        let script = r#"
+            case "$PWD" in */tokendex-*) ;; *) exit 2;; esac
+            read -r a; read -r b; read -r c
+            case "$a$b$c" in *initialize*initialized*account/rateLimits/read*) ;; *) exit 3;; esac
+            printf '%s\n' 'not json' '{"id":1,"result":{}}' '{"id":2,"method":"ask"}' "$ANSWER"
+            while read -r more; do :; done
+        "#;
+        let start = Instant::now();
+        let told = ask_limits(stand_in(script), Duration::from_secs(5), || false);
+        assert_eq!(told.as_deref(), Some(ANSWER));
+        assert!(start.elapsed() < FAREWELL);
+        let start = Instant::now();
+        let odd =
+            r#"read -r a; printf '%s\n' '{"id":2,"result":{"rateLimits":7}}'; exec /bin/sleep 30"#;
+        let told = ask_limits(stand_in(odd), Duration::from_secs(30), || false).unwrap();
+        assert_eq!(parse_answer(&told, 7), None);
+        assert!(start.elapsed() < FAREWELL * 3);
+        let missing = Command::new("/tokendex-missing-codex");
+        assert_eq!(ask_limits(missing, Duration::from_secs(5), || false), None);
+        let start = Instant::now();
+        let gone = stand_in("read -r a; exit 1");
+        assert_eq!(ask_limits(gone, Duration::from_secs(5), || false), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_or_unwanted_query_is_ended() {
+        for cancel in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let kept = dir.path().join("pid");
+            let mut command = stand_in("printf '%s' $$ > \"$KEPT\"; exec /bin/sleep 30");
+            command.env("KEPT", &kept);
+            let start = Instant::now();
+            let short = Duration::from_millis(200);
+            let timeout = if cancel { short * 100 } else { short };
+            let told = ask_limits(command, timeout, || cancel && start.elapsed() >= short);
+            assert_eq!(told, None);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let pid = std::fs::read_to_string(kept).unwrap();
+            let mut look = Command::new("/bin/kill");
+            let look = look.args(["-0", &pid]).stderr(Stdio::null());
+            assert!(!look.status().unwrap().success());
+        }
     }
 
     #[test]

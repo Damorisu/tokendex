@@ -2,9 +2,10 @@ mod draw;
 mod screenshot;
 mod theme;
 
-use crate::model::{Collected, Tool};
+use crate::model::{Collected, RateSnapshot, Tool};
 use crate::scan::Source;
 use crate::sources::agy::{self, QuotaSnapshot, QuotaState};
+use crate::sources::codex;
 use crate::stats::{self, Report};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -62,6 +63,7 @@ pub struct Opts {
     pub refresh: Duration,
     pub days: usize,
     pub agy_quota: bool,
+    pub codex_quota: bool,
     pub demo: bool,
     pub view: View,
 }
@@ -70,17 +72,18 @@ enum Msg {
     Data(Collected, Duration),
     Checked(Duration),
     Quota(Option<QuotaSnapshot>),
+    CodexLimits(Option<RateSnapshot>),
 }
 
 struct Wake {
     scan: Sender<()>,
-    quota: Option<QuotaWorker>,
+    quotas: Vec<QuotaWorker>,
 }
 
 impl Wake {
     fn rescan(&self) {
         let _ = self.scan.send(());
-        if let Some(quota) = &self.quota {
+        for quota in &self.quotas {
             let _ = quota.wake.send(());
         }
     }
@@ -106,6 +109,7 @@ pub struct App {
     usd_krw: f64,
     data: Option<Collected>,
     quota: QuotaState,
+    codex_limits: Option<RateSnapshot>,
     demo: bool,
     pub report: Option<Report>,
     pub view: View,
@@ -132,6 +136,7 @@ impl App {
             } else {
                 QuotaState::Off
             },
+            codex_limits: None,
             report: None,
             view: opts.view,
             sort: Sort::Recent,
@@ -179,6 +184,7 @@ impl App {
             Msg::Data(mut data, took) => {
                 if !self.demo {
                     self.quota.apply(&mut data);
+                    codex::show_live(self.codex_limits, &mut data);
                 }
                 self.data = Some(data);
                 self.scan_time = took;
@@ -191,6 +197,13 @@ impl App {
                 self.quota = QuotaState::Finished(result);
                 if let Some(data) = &mut self.data {
                     self.quota.apply(data);
+                }
+            }
+            Msg::CodexLimits(None) => return false,
+            Msg::CodexLimits(live) => {
+                self.codex_limits = live;
+                if let Some(data) = &mut self.data {
+                    codex::show_live(live, data);
                 }
             }
         }
@@ -290,18 +303,29 @@ impl App {
     }
 }
 
-fn spawn_quota_worker(tx: Sender<Msg>) -> QuotaWorker {
-    spawn_quota_worker_with(tx, Duration::from_secs(60), |stopping, forced| {
-        agy::query_quota_until(Duration::from_secs(30), forced, || {
-            stopping.load(Ordering::Relaxed)
+const POLL: Duration = Duration::from_secs(60);
+const LONGEST: Duration = Duration::from_secs(30);
+
+fn spawn_quota_workers(opts: &Opts, tx: &Sender<Msg>) -> Vec<QuotaWorker> {
+    let agy = (opts.agy_quota && !opts.demo).then(|| {
+        spawn_quota_worker_with(tx.clone(), POLL, |stopping, forced| {
+            let stopped = || stopping.load(Ordering::Relaxed);
+            Msg::Quota(agy::query_quota_until(LONGEST, forced, stopped))
         })
-    })
+    });
+    let codex = (opts.codex_quota && !opts.demo).then(|| {
+        spawn_quota_worker_with(tx.clone(), POLL, |stopping, forced| {
+            let stopped = || stopping.load(Ordering::Relaxed);
+            Msg::CodexLimits(codex::query_limits_until(LONGEST, forced, stopped))
+        })
+    });
+    agy.into_iter().chain(codex).collect()
 }
 
 fn spawn_quota_worker_with(
     tx: Sender<Msg>,
     interval: Duration,
-    mut query: impl FnMut(&AtomicBool, bool) -> Option<QuotaSnapshot> + Send + 'static,
+    mut query: impl FnMut(&AtomicBool, bool) -> Msg + Send + 'static,
 ) -> QuotaWorker {
     let (wake, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -311,7 +335,7 @@ fn spawn_quota_worker_with(
         while !stopping.load(Ordering::Relaxed) {
             let started = Instant::now();
             let result = query(&stopping, forced);
-            if stopping.load(Ordering::Relaxed) || tx.send(Msg::Quota(result)).is_err() {
+            if stopping.load(Ordering::Relaxed) || tx.send(result).is_err() {
                 return;
             }
             forced = match rx.recv_timeout(interval.saturating_sub(started.elapsed())) {
@@ -334,7 +358,7 @@ fn spawn_quota_worker_with(
 fn spawn_worker(opts: &Opts) -> (Receiver<Msg>, Wake) {
     let (tx, rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let quota = (opts.agy_quota && !opts.demo).then(|| spawn_quota_worker(tx.clone()));
+    let quotas = spawn_quota_workers(opts, &tx);
     let (refresh, demo) = (opts.refresh, opts.demo);
     std::thread::spawn(move || {
         let mut source = Source::new(demo, chrono::Local::now().timestamp());
@@ -361,7 +385,7 @@ fn spawn_worker(opts: &Opts) -> (Receiver<Msg>, Wake) {
         rx,
         Wake {
             scan: wake_tx,
-            quota,
+            quotas,
         },
     )
 }
@@ -384,7 +408,8 @@ fn snapshot_buffer(opts: &Opts, width: u16, height: u16) -> ratatui::buffer::Buf
         return ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, height));
     }
     let t = Instant::now();
-    let data = Source::once(opts.demo, opts.agy_quota, chrono::Local::now().timestamp());
+    let now = chrono::Local::now().timestamp();
+    let data = Source::once(opts.demo, opts.agy_quota, opts.codex_quota, now);
     let mut app = App::new(opts);
     app.scan_time = t.elapsed();
     app.data = Some(data);
@@ -463,11 +488,12 @@ mod tests {
             refresh: Duration::from_millis(10),
             days: 14,
             agy_quota: true,
+            codex_quota: true,
             demo: true,
             view: View::Sessions,
         };
         let (rx, wake) = spawn_worker(&opts);
-        assert!(wake.quota.is_none());
+        assert!(wake.quotas.is_empty());
         let mut app = App::new(&opts);
         assert_eq!(app.view, View::Sessions);
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -492,6 +518,7 @@ mod tests {
                 refresh: Duration::from_secs(2),
                 days: 14,
                 agy_quota: true,
+                codex_quota: true,
                 demo: true,
                 view,
             };
@@ -525,7 +552,8 @@ mod tests {
     #[test]
     fn quota_worker_polls_immediately_on_schedule_and_on_rescan_without_running_agy() {
         let (tx, rx) = mpsc::channel();
-        let worker = spawn_quota_worker_with(tx, Duration::from_millis(40), |_, _| None);
+        let worker =
+            spawn_quota_worker_with(tx, Duration::from_millis(40), |_, _| Msg::Quota(None));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Msg::Quota(None)
@@ -540,7 +568,7 @@ mod tests {
         let (seen, forced) = mpsc::channel();
         let worker = spawn_quota_worker_with(tx, Duration::from_secs(60), move |_, force| {
             seen.send(force).unwrap();
-            None
+            Msg::Quota(None)
         });
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -550,7 +578,7 @@ mod tests {
         let (scan, scans) = mpsc::channel();
         let wake = Wake {
             scan,
-            quota: Some(worker),
+            quotas: vec![worker],
         };
         let mut app = app_with_ties();
         app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &wake);
@@ -571,7 +599,7 @@ mod tests {
             while !stopping.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            None
+            Msg::Quota(None)
         });
         ready.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(worker);
@@ -586,6 +614,7 @@ mod tests {
                 refresh: Duration::from_secs(2),
                 days: 14,
                 agy_quota: true,
+                codex_quota: true,
                 demo: false,
                 view: View::Dashboard,
             });
@@ -617,6 +646,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_codex_limits_survive_rescans_and_failures_until_newer_ones_come() {
+        let at = |ts| RateSnapshot {
+            ts,
+            primary: None,
+            secondary: None,
+        };
+        let scanned = |ts| {
+            let mut data = Collected::default();
+            data.limits[1] = Some(at(ts));
+            Msg::Data(data, Duration::ZERO)
+        };
+        let shown = |app: &App| app.data.as_ref().unwrap().limits[1].map(|limits| limits.ts);
+        let mut app = app_with_ties();
+        assert!(app.update(Msg::CodexLimits(Some(at(20)))));
+        assert_eq!(shown(&app), Some(20));
+        app.update(scanned(10));
+        assert_eq!(shown(&app), Some(20));
+        assert!(!app.update(Msg::CodexLimits(None)));
+        app.update(scanned(11));
+        assert_eq!(shown(&app), Some(20));
+        app.update(scanned(30));
+        assert_eq!(shown(&app), Some(30));
+        assert!(app.update(Msg::CodexLimits(Some(at(40)))));
+        assert_eq!(shown(&app), Some(40));
+    }
+
     fn app_with_ties() -> App {
         let now = chrono::Local::now().timestamp();
         let events = Tool::ALL
@@ -641,6 +697,7 @@ mod tests {
             refresh: Duration::from_secs(2),
             days: 14,
             agy_quota: false,
+            codex_quota: false,
             demo: false,
             view: View::Dashboard,
         });
@@ -702,7 +759,8 @@ mod tests {
         });
         app.rebuild();
         let (scan, _) = mpsc::channel();
-        let wake = Wake { scan, quota: None };
+        let quotas = Vec::new();
+        let wake = Wake { scan, quotas };
         let check = |app: &App| match app.table.selected() {
             Some(i) => assert!(i < app.row_count()),
             None => assert_eq!(app.row_count(), 0),
@@ -738,7 +796,8 @@ mod tests {
     fn dashboard_keys_toggle_sessions_change_range_and_rescan() {
         let mut app = app_with_ties();
         let (scan, rx) = mpsc::channel();
-        let wake = Wake { scan, quota: None };
+        let quotas = Vec::new();
+        let wake = Wake { scan, quotas };
         let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE), &wake);
         assert_eq!(app.view, View::Dashboard);
         assert_eq!(app.row_count(), 0);
@@ -774,7 +833,8 @@ mod tests {
     #[test]
     fn quit_keys_work_from_the_dashboard_sessions_and_help() {
         let (scan, _) = mpsc::channel();
-        let wake = Wake { scan, quota: None };
+        let quotas = Vec::new();
+        let wake = Wake { scan, quotas };
         for view in View::ALL {
             for help in [false, true] {
                 for key in [

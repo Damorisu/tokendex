@@ -2,6 +2,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod pb;
+mod quota;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
