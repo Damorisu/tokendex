@@ -22,6 +22,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 |---|---|
 | `src/sources/{claude,codex,agy}.rs` | 도구별 로그 파서 |
 | `src/sources/pb.rs` | 스키마 없는 protobuf 읽기 (agy) |
+| `src/sources/quota.rs` | 남은 양 조회 공유: 프로그램 찾기, 캐시, 잠금 (agy·codex) |
 | `src/scan.rs` | 증분 스캐너: 파일 크기·mtime·inode를 기억하고 이어 쓴 줄만 읽는다 |
 | `src/pricing.rs` | 모델·UTC 적용일·프롬프트 구간별 API 정가와 이벤트 비용 환산 |
 | `src/stats.rs` | 집계 (기간별 합계, 5시간 창, 분당 토큰, 세션, 모델) |
@@ -33,20 +34,23 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - **Claude 사용량**: `~/.claude/projects/**/*.jsonl`의 assistant 줄 `message.usage`. 스트리밍과 이어하기 때문에 같은 메시지가 여러 줄·여러 파일에 나온다 → `message.id + requestId`로 중복 제거.
 - **Claude 남은 양**: `~/.claude/usage.json` (`five_hour`/`seven_day`의 `used_percentage`, `resets_at`). 사용자의 statusline 스크립트(`~/.claude/statusline.sh`)가 Claude Code의 `rate_limits`를 받아 기록한다.
 - **Codex 사용량**: `~/.codex/sessions/**/rollout-*.jsonl`과 압축된 `*.jsonl.zst`(같은 폴더에 있음). `token_count` 이벤트의 세션 누적 `total_token_usage`를 **차이로** 계산한다. `last_token_usage` 합은 약 3% 적게 나온다. `input_tokens`에 캐시가 포함되어 있다.
-- **Codex 남은 양**: 같은 이벤트의 `rate_limits.primary`(5시간)·`secondary`(주간).
+- **Codex 남은 양**: 두 곳 가운데 더 새로운 것을 쓴다.
+  - 로그: 같은 이벤트의 `rate_limits.primary`(5시간)·`secondary`(주간). 이 컴퓨터에서 codex를 마지막으로 쓴 때의 값이다.
+  - 조회: `codex app-server`에 줄 단위 JSON으로 `initialize` → `initialized` → `account/rateLimits/read`를 보낸다. 대화를 시작하지 않으며 약 0.7초 걸린다. 60초마다 조회하고, 실패하면 로그의 값을 본 때와 함께 그대로 둔다.
 - **agy 사용량**: `~/.gemini/antigravity{-cli,}/conversations/*.db`의 `gen_metadata.data` protobuf 필드 1→17→2 (2=입력, 3=출력(=9+10), 5=캐시 읽기). 시각은 `last_step_index`가 가리키는 `steps.metadata` 필드 1의 Timestamp.
 - **agy 프로젝트**: `conversation_summaries.db`의 `workspace_uris`.
 - **agy 남은 양**: 로컬 파일에는 없다. `agy -p "/usage" --output-format json`이 턴·토큰을 쓰지 않고(새 대화도 안 생김) `command.data.groups[].buckets[]`의 `remaining_fraction`, `reset_time`을 돌려준다(약 7초). `gemini-5h`/`gemini-weekly`가 agy 본 한도이고, `3p-*`는 agy 안에서 쓰는 Claude/GPT 한도다. 60초마다 조회한다.
-- **agy 찾기와 조회 공유**: `agy`는 `PATH`에서 먼저 찾고, 없으면 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`에서 찾는다(Ghostty 셸 PATH에 homebrew가 없어 조회가 실패한 적이 있다). 조회 결과(원문)는 `dirs::cache_dir()/tokendex/agy-quota.json`에 두고 55초 안이면 모든 인스턴스가 재사용한다. 조회는 `agy-quota.lock`(OS 파일 잠금, 프로세스 종료 시 자동 해제)으로 한 인스턴스만 한다. `r`은 그 순간 이후에 쓰인 결과만 받는다.
+- **찾기와 조회 공유**: `agy`와 `codex`는 `PATH`에서 먼저 찾고, 없으면 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`에서 찾는다(Ghostty 셸 PATH에 homebrew가 없어 조회가 실패한 적이 있다). 조회 결과(원문)는 `dirs::cache_dir()/tokendex/`의 `agy-quota.json`·`codex-quota.json`에 두고 55초 안이면 모든 인스턴스가 재사용한다. 조회는 `agy-quota.lock`·`codex-quota.lock`(OS 파일 잠금, 프로세스 종료 시 자동 해제)으로 한 인스턴스만 한다. `r`은 그 순간 이후에 쓰인 결과만 받는다.
 
 - **API 정가 환산** (2026-11-30 확인): claude가 확정한 USD/100만 토큰 가격표를 `src/pricing.rs` 상수로 사용한다. 실제 구독 청구액이 아닌 API 정가 환산값이며, 가격 없는 모델의 토큰은 `unpriced_tokens`로 따로 세어 JSON에 남긴다. 모델별 UTC 적용일과 이벤트 프롬프트 크기 경계를 적용하고 Claude 캐시 쓰기 5분/1시간 TTL 및 fast 2배를 반영한다.
-- **가격 출처** (2026-11-30 확인): Anthropic <https://platform.claude.com/docs/en/about-claude/pricing>, OpenAI <https://developers.openai.com/api/docs/pricing>, Google <https://ai.google.dev/gemini-api/docs/pricing> 및 Gemini Hydrogen의 Vertex Global <https://cloud.google.com/vertex-ai/generative-ai/pricing>. `status=third-party`는 `gpt-5.4-mini`(<https://benchlm.ai>)와 `gpt-5.3-codex`(<https://litellm.ai>), `status=estimated`는 `gemini-4-argon-c`(Argon 단가), `gemini-3.8-flash-n`·`gemini-3.7-flash-control`(Flash 단가)이다. `codex-auto-review`·`unknown`과 표에 없는 모델은 가격 없음으로 둔다. Argon·Carbon·Argon C는 2026-12-01, Flash·Flash N·Flash Control은 2027-01-01에 프로모션 종료 단가를 적용한다.
+- **가격 출처** (2026-11-30 확인): Anthropic <https://platform.claude.com/docs/en/about-claude/pricing>, OpenAI <https://developers.openai.com/api/docs/pricing>, Google <https://ai.google.dev/gemini-api/docs/pricing> 및 Gemini Hydrogen의 Vertex Global <https://cloud.google.com/vertex-ai/generative-ai/pricing>. `status=third-party`는 `gpt-5.4-mini`(<https://benchlm.ai>)와 `gpt-5.3-codex`(<https://litellm.ai>), `status=estimated`는 `gemini-4-argon-c`(Argon 단가), `gemini-3.8-flash-n`·`gemini-3.7-flash-control`(Flash 단가)이다. `codex-auto-review`·`unknown`과 표에 없는 모델은 가격 없음으로 둔다. 2026-12-25에 Anthropic·OpenAI·Google 공식 표를 다시 확인해 `claude-opus-5-6`, `claude-sonnet-5-6`, `gpt-6.3-astra`를 넣었다. `gpt-5.6-sol`은 공식 가격이 바뀌었는데 바뀐 날을 몰라 확인한 날(2026-12-25)부터 적용한다. Argon·Carbon·Argon C는 2026-12-01, Flash·Flash N·Flash Control은 2027-01-01에 프로모션 종료 단가를 적용한다.
 - **원화 환율** (2026-11-30 확인): 기본 `1335.4 KRW/USD`는 하나은행 2026-11-27 최종 고시 매매기준율(<https://www.kebhana.com/cont/mall/mall15/mall1501/index.jsp>)이다. `--krw-rate`가 `TOKENDEX_USD_KRW`보다 우선하며 허용 범위는 100~10000이다. 데모 기본값도 동일하다.
 
 ## 규칙
 
 - agy를 실행할 때(`/usage`)는 반드시 `--log-file`을 임시 폴더로 준다.
 - **agy 폴더에 아무것도 쓰지 않는다.** SQLite는 `immutable=1` URI로 열고, WAL이 비어 있지 않을 때만 임시 폴더의 복사본을 연다. 일반 읽기 전용으로 열어도 `-shm`/`-wal`이 생긴다.
+- codex를 실행할 때는 `app-server --disable plugins`로 한도만 묻고 대화를 시작하지 않는다. `--disable plugins`를 빼면 띄울 때마다 등록된 플러그인 저장소에 `git ls-remote`를 보낸다.
 - 인증 파일(`oauth_creds.json`, `auth.json`, `.credentials.json` 등)은 읽지 않는다.
 - 색은 `src/tui/theme.rs`의 검증된 팔레트만 쓴다(Claude 주황, Codex 파랑, agy 청록. 색각 이상 검사 통과). 도구 색은 마커·막대·선에만 쓰고, 글자는 중립색으로 쓴다. 상태 색(경고·위험)은 아이콘과 글자를 함께 쓴다.
 - 화면은 60~220칸 어디서도 넘치거나 패닉하지 않아야 한다. 렌더 테스트가 여러 크기를 검사한다.
@@ -57,7 +61,7 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 에이전트끼리 화면을 두고 상의할 수 있도록, **화면에 영향을 주는 변경은 항상 스크린샷으로 증거를 남긴다.**
 
 - 실데이터 증거: `scripts/shot.sh <label>` → `.shots/<label>-80x30.{svg,png}`, `.shots/<label>-140x45.{svg,png}`. `.shots/`는 gitignore되며 커밋하지 않는다.
-- README용 공개 이미지: `scripts/shot.sh --demo <label>` → `docs/images/dashboard-140x45.png`, `docs/images/dashboard-80x30.png`, `docs/images/sessions-140x45.png`. 실제 파일·agy 명령을 사용하지 않는 `--demo` 데이터만 허용한다. SVG는 임시 폴더에 만들고 PNG만 저장소에 남긴다. PNG 변환이 막힌 환경(codex 샌드박스 등)에서는 보존된 임시 SVG 경로를 보고하여 claude가 변환한다.
+- README용 공개 이미지: `scripts/shot.sh --demo <label>` → `docs/images/dashboard-140x45.png`, `docs/images/dashboard-80x30.png`, `docs/images/sessions-140x45.png`. 실제 파일과 agy·codex 명령을 사용하지 않는 `--demo` 데이터만 허용한다. SVG는 임시 폴더에 만들고 PNG만 저장소에 남긴다. PNG 변환이 막힌 환경(codex 샌드박스 등)에서는 보존된 임시 SVG 경로를 보고하여 claude가 변환한다.
 - 워커의 `.runs/<역할>.out.md`, claude의 보고, 작업 기록에 스크린샷 경로를 적는다. 바꾸기 전과 후를 비교할 때는 label에 `before-`/`after-`를 붙인다.
 - 검토하는 쪽은 숫자·텍스트만 보지 말고 스크린샷을 열어 확인한다(claude는 Read로 PNG를 본다).
 - `docs/images/`의 데모 PNG는 커밋한다. 공개 저장소와 README에는 실데이터(프로젝트·모델 이름, 토큰 수)가 들어간 스크린샷을 절대 넣지 않는다.
@@ -73,6 +77,16 @@ claude · codex · agy의 로컬 로그를 읽어 **토큰 사용량과 남은 �
 - **작업 기록은 이 파일의 「작업 기록」에 최신순으로 남긴다.** 날짜, 한 일, 결정, 남은 문제를 적는다.
 
 ## 작업 기록
+
+### 2026-12-25 codex 남은 양을 도구에서 직접 읽기
+- 사용자 보고: codex의 남은 양이 tokendex에 온전히 갱신되지 않는다.
+- 원인: codex 남은 양을 세션 로그에서만 읽었다. 이 컴퓨터에서 codex를 쓰지 않는 동안에는 마지막으로 쓴 때의 값이 그대로 남고, 다른 곳에서 쓴 양은 보이지 않는다. agy는 직접 조회하므로 맞았다.
+- 수정: `codex app-server`에 60초마다 직접 묻고, 로그와 조회 가운데 더 새로운 값을 쓴다. agy가 쓰던 찾기·캐시·잠금을 `src/sources/quota.rs`로 옮겨 함께 쓴다. 끄는 선택은 `--no-codex-quota`(`TOKENDEX_NO_CODEX_QUOTA=1`)다. `--once`·`--json`은 로그 읽기와 두 조회를 동시에 한다.
+- 결정: 플러그인 기능을 끄고 띄운다(끄지 않으면 매번 플러그인 저장소에 접속한다). 조회에 실패하면 따로 알리지 않고 카드 아래 "as of … ago"로 값의 나이를 보여 준다.
+- 함께 고침: 다른 곳에서만 쓴 창은 이 컴퓨터의 토큰 기록이 0이라 남은 토큰이 "≈ 0"으로 나왔다. 이제 추정하지 않는다. 일부만 다른 곳에서 썼으면 추정이 실제보다 적게 나온다.
+- 가격표: 새 모델 세 개가 빠져 금액이 실제보다 훨씬 작게 나왔다. 공식 표에서 확인해 넣고, 표에 있는 Anthropic·OpenAI 모델 30개를 스크립트로 공식 표와 대조했다(다름 0).
+- 검증: 릴리스 빌드 경고 0개, 테스트 92개 통과·1개 무시, clippy 신규 0. 별도 Python 조회와 5시간·주간 값과 리셋 시각이 일치한다. 조회 한 번에 약 0.7초·CPU 0.1초이고 딸린 프로세스가 없다. 화면은 `.shots/before-codex-live-{80x30,140x45}.png`, `.shots/after-codex-live-{80x30,140x45}.png`.
+- 남은 문제: 이미 떠 있는 tokendex는 다시 켜야 반영된다. `gemini-4-hydrogen-tiered-high`는 공식 표에서 찾지 못해 가격 없음으로 둔다. 군더더기 점검은 아직 하지 않았다. codex를 쓸 수 없는 동안이라 사용자 허락을 받아 claude가 커밋하고 push했다.
 
 ### 2026-12-04 agy 남은 양 표시 복구와 조회 공유
 - 사용자 보고: tokendex에 agy 남은 양이 뜨지 않고, `work`로 연 탭은 `tokendex --no-agy-quota`로 켜진다.

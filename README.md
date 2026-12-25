@@ -31,7 +31,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 | --- | --- |
 | `-r, --refresh <S>` | Rescan interval in seconds (`1`–`60`, default `2`) |
 | `-d, --days <N>` | Initial range: `7`, `14`, `30`, `60`, or `90` days (default `14`) |
-| `--demo` | Use synthetic data only (no local logs or `agy`) |
+| `--demo` | Use synthetic data only (no local logs, `agy` or `codex`) |
 | `--json` | Print one snapshot as JSON and exit |
 | `--once` | Print one plain-text frame and exit |
 | `--screenshot <FILE.svg>` | Save one frame as SVG and exit |
@@ -39,6 +39,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 | `--view <dashboard\|sessions>` | Initial live view or frame view (default `dashboard`) |
 | `--krw-rate <KRW>` | KRW per USD exchange rate (`100`–`10000`, default `1335.4`; also `TOKENDEX_USD_KRW`, option takes precedence) |
 | `--no-agy-quota` | Disable `agy /usage` polling (also `TOKENDEX_NO_AGY_QUOTA=1`) |
+| `--no-codex-quota` | Disable `codex app-server` polling and show only the limits found in session logs (also `TOKENDEX_NO_CODEX_QUOTA=1`) |
 | `-h, --help` / `-V, --version` | Show help or version |
 
 ### Keybindings
@@ -46,7 +47,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 | Key | Scope | Action |
 | --- | --- | --- |
 | `q` / `Esc` / `Ctrl-C` / `F10` | Global | Quit |
-| `r` / `F5` | Global | Rescan logs and run a fresh `agy /usage` |
+| `r` / `F5` | Global | Rescan logs and ask `agy` and `codex` for fresh limits |
 | `←` / `→` or `[` / `]` (`F2` next) | Global | Step date range (`7`–`90` days) |
 | `Tab` / `Shift-Tab` / `F4` | Global | Toggle Dashboard and Sessions |
 | `?` / `h` / `F1` | Global | Open help overlay |
@@ -61,7 +62,7 @@ Run `tokendex` for the live dashboard, or `tokendex --demo` to try it with synth
 ```mermaid
 flowchart LR
     CL["Claude logs + usage.json"] --> SC["Scanner"]
-    CX["Codex sessions"] --> SC
+    CX["Codex sessions + app-server"] --> SC
     AG["agy conversations + /usage"] --> SC
     SC --> ST["Stats Aggregator"]
     DM["--demo"] --> ST
@@ -77,13 +78,16 @@ flowchart LR
     CL["Claude statusLine"] --> CUJ["~/.claude/usage.json"]
     CUJ --> LIM["Official Limits (5h / weekly)"]
     CX["Codex session logs"] --> LIM
+    CA["codex app-server (every 60s)"] --> LIM
     AG["agy /usage (every 60s)"] --> LIM
     LIM --> EST["Remaining Estimate + ETA"]
     LOG["Window Tokens + 5m Burn Rate"] --> EST
     EST --> CARD["Tool Cards (% left, ETA, alerts)"]
 ```
 
-`agy` is looked up on `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. Running instances share one `agy /usage` result through the user cache directory (`tokendex/agy-quota.json`, reused for 55 seconds), so several dashboards poll `agy` only once.
+`agy` and `codex` are looked up on `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. Running instances share one answer from each through the user cache directory (`tokendex/agy-quota.json` and `tokendex/codex-quota.json`, reused for 55 seconds), so several dashboards poll each tool only once.
+
+Codex limits come from the newer of two places: the session logs and `codex app-server`, which is asked only for the account's rate limits and never starts a conversation. When it cannot be reached, the logged limits stay on screen with their age.
 
 Claude remaining limits require configuring your Claude Code `statusLine` command to write rate-limit snapshots to `~/.claude/usage.json` (or `$CLAUDE_CONFIG_DIR/usage.json`).
 
